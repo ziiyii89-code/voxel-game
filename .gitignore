@@ -1,0 +1,17 @@
+# Dependencies (none — Three.js is loaded from CDN)
+node_modules/
+
+# OS / editor cruft
+.DS_Store
+Thumbs.db
+*.swp
+.idea/
+.vscode/
+
+# Logs
+*.log
+npm-debug.log*
+
+# Local server / temp
+.cache/
+*.tmp
