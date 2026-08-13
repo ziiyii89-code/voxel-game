@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <link rel="icon" href="data:," />
-  <title>体素世界 · Voxel Game</title>
+  <title>跑酷迷宫 · Voxel Parkour</title>
   <style>
     * { margin: 0; padding: 0; box-sizing: border-box; }
     html, body { width: 100%; height: 100%; overflow: hidden; background: #000; }
@@ -137,6 +137,7 @@
     }
     #courseTimer { font-size: 24px; font-weight: 700; font-variant-numeric: tabular-nums; letter-spacing: 1px; }
     #courseCheckpoint { font-size: 13px; color: #bfe4c8; }
+    #lavaStrikes { font-size: 13px; color: #ffb08a; }
 
     /* Win overlay */
     #win {
@@ -214,10 +215,11 @@
     <div id="coursePanel" class="hidden">
       <div id="courseTimer">0:00.0</div>
       <div id="courseCheckpoint">检查点 0/0</div>
+      <div id="lavaStrikes">岩浆 0/3</div>
     </div>
     <div id="stats">
       <div class="stat"><span class="stat-ico">❤️</span><div class="bar"><div id="healthFill" class="fill health"></div></div></div>
-      <div class="stat"><span class="stat-ico">🍗</span><div class="bar"><div id="hungerFill" class="fill hunger"></div></div></div>
+      <div class="stat" id="hungerStat"><span class="stat-ico">🍗</span><div class="bar"><div id="hungerFill" class="fill hunger"></div></div></div>
     </div>
     <div id="hotbar"></div>
   </div>
@@ -245,26 +247,20 @@
   </div>
 
   <div id="overlay">
-    <h1>体素世界</h1>
-    <div class="sub">VOXEL GAME · Three.js</div>
-    <div class="modesel">
-      <div id="modeSandbox" class="mode-btn selected">沙盒模式<span class="mode-sub">自由建造探索</span></div>
-      <div id="modeCourse" class="mode-btn">跑酷迷宫<span class="mode-sub">计时闯关</span></div>
-    </div>
+    <h1>跑酷迷宫</h1>
+    <div class="sub">PARKOUR · MAZE</div>
     <button id="startBtn">点击开始</button>
     <div class="help">
-      <div><span class="k">WASD</span> 移动</div>
+      <div><span class="k">WASD</span> 移动 / 游泳上浮</div>
       <div><span class="k">鼠标</span> 视角</div>
-      <div><span class="k">空格</span> 跳跃</div>
-      <div><span class="k">Shift</span> 加速 / 下降</div>
-      <div><span class="k">左键</span> 破坏方块（沙盒）</div>
-      <div><span class="k">右键</span> 放置 / 吃食物（沙盒）</div>
-      <div><span class="k">1-9 / 滚轮</span> 选择快捷栏</div>
-      <div><span class="k">E</span> 打开背包（沙盒）</div>
-      <div><span class="k">F / 双击空格</span> 飞行（仅沙盒）</div>
-      <div><span class="k">R</span> 重置 / 重玩</div>
+      <div><span class="k">空格</span> 跳跃 / 上浮</div>
+      <div><span class="k">Shift</span> 加速 / 下潜</div>
+      <div><span class="k">入水</span> 不会重置，自己游回去</div>
+      <div><span class="k">岩浆</span> 扣 1 格血，连续 3 次重开</div>
+      <div><span class="k">掉血</span> 2 分钟后恢复</div>
+      <div><span class="k">R</span> 重新开始</div>
     </div>
-    <div class="credit">沙盒：收集与建造 · 跑酷迷宫：避开岩浆与深渊，尽快到达终点</div>
+    <div class="credit">掉入虚空回到检查点 · 站稳后连续岩浆计数清零</div>
   </div>
 
   <!-- A visible error banner so module-load / runtime failures aren't silent. -->

@@ -1,23 +1,19 @@
-// Entry point: renderer, scene, lighting, and a small mode state machine that
-// switches between the free-play sandbox world and the 跑酷迷宫 (parkour + maze)
-// course. Owns the main loop, survival ticking (sandbox), course logic
-// (timer / checkpoints / hazards / finish), and periodic auto-save (sandbox).
+// Entry point: renderer, scene, lighting, and the 跑酷迷宫 loop
+// (timer / checkpoints / lava health / finish).
 import * as THREE from 'three';
 import { World } from './world.js';
 import { Player, EYE_HEIGHT } from './player.js';
 import { Controls } from './controls.js';
 import { UI } from './ui.js';
 import { Inventory } from './inventory.js';
-import { ITEM } from './items.js';
-import { isLava, isWater } from './blocks.js';
 import { generateCourse } from './course.js';
-import {
-  loadSave, writeSave, clearSave, buildSaveData,
-  loadMode, saveMode, loadBest, saveBest,
-} from './storage.js';
+import { loadBest, saveBest } from './storage.js';
 
-const DAY_LENGTH = 180; // seconds for a full day/night cycle (sandbox)
-const STARTING_BREAD = 3;
+const DAY_LENGTH = 180;
+const COURSE_HP = 3;
+const LAVA_MAX_STRIKES = 3;
+const LAVA_HEAL_SEC = 120;
+const LAVA_SAFE_RESET = 1.5;
 
 const renderer = new THREE.WebGLRenderer({ antialias: true });
 renderer.setSize(window.innerWidth, window.innerHeight);
@@ -55,8 +51,7 @@ const ui = new UI(inventory);
 
 let world = null;
 let player = null;
-let dayTime = 0.28;
-let gameMode = 'sandbox';
+let dayTime = 0.30;
 let course = null;
 let courseState = null;
 let controls = null;
@@ -67,7 +62,7 @@ function syncControls() {
   controls.player = player;
   controls.world = world;
   controls.inventory = inventory;
-  controls.courseMode = gameMode === 'course';
+  controls.courseMode = true;
   controls.course = course;
   controls.courseState = courseState;
 }
@@ -82,44 +77,21 @@ function disposeWorld() {
   removeCourseLights();
 }
 
-// --- sandbox mode -----------------------------------------------------------
-
-function startSandbox() {
-  disposeWorld();
-  const s = loadSave();
-  world = new World(scene, s && s.seed ? s.seed : 1337);
-  world.mode = 'sandbox';
-  world.renderDistance = 6;
-  if (s && s.edits) world.loadEdits(s.edits);
-
-  inventory.clear();
-  if (s && s.inventory) inventory.loadObject(s.inventory);
-  if (s && s.hotbar) ui.setHotbar(s.hotbar, s.selected || 0);
-  else { ui.setHotbar(new Array(9).fill(null), 0); inventory.add(ITEM.BREAD, STARTING_BREAD); }
-
-  if (s && s.player) {
-    const sp = s.player;
-    player = new Player(sp.x, sp.y, sp.z);
-    player.yaw = sp.yaw || 0;
-    player.pitch = sp.pitch || 0;
-    player.flying = !!sp.flying;
-    if (typeof sp.health === 'number') player.health = sp.health;
-    if (typeof sp.hunger === 'number') player.hunger = sp.hunger;
-  } else {
-    const sh = world.surfaceHeight(8, 8);
-    player = new Player(8.5, sh + 2, 8.5);
-  }
-  player.fallDamageEnabled = true;
-
-  dayTime = s && typeof s.dayTime === 'number' ? s.dayTime : 0.28;
-  course = null;
-  courseState = null;
-  ui.setCourseHud(false);
-  syncControls();
-  primeChunks();
-}
-
 // --- course mode ------------------------------------------------------------
+
+function freshCourseState() {
+  return {
+    started: false,
+    elapsed: 0,
+    currentCheckpoint: 0,
+    finished: false,
+    lavaStrikes: 0,
+    inLavaPrev: false,
+    safeTimer: 0,
+    healClock: 0,
+    healAt: [],
+  };
+}
 
 function startCourse() {
   disposeWorld();
@@ -138,13 +110,16 @@ function startCourse() {
 
   player = new Player(course.spawn.x, course.spawn.y, course.spawn.z);
   player.fallDamageEnabled = false;
-  dayTime = 0.30; // fixed daytime
+  player.health = COURSE_HP;
+  player.flying = false;
+  dayTime = 0.30;
 
-  courseState = { started: false, elapsed: 0, currentCheckpoint: 0, finished: false };
+  courseState = freshCourseState();
   addCourseLights();
   ui.setCourseHud(true);
   ui.updateCourseTimer(0);
   ui.setCheckpointText(0, course.checkpoints.length - 1);
+  ui.updateCourseVitals(player.health, COURSE_HP, 0, LAVA_MAX_STRIKES);
   syncControls();
   primeChunks();
 }
@@ -168,24 +143,6 @@ function removeCourseLights() {
   courseLights.length = 0;
 }
 
-// --- mode switching ---------------------------------------------------------
-
-function switchGameMode(m) {
-  if (m === gameMode && world) return;
-  gameMode = m;
-  saveMode(m);
-  updateModeButtons();
-  if (m === 'course') startCourse();
-  else startSandbox();
-}
-
-function updateModeButtons() {
-  const sb = document.getElementById('modeSandbox');
-  const cb = document.getElementById('modeCourse');
-  if (sb) sb.classList.toggle('selected', gameMode === 'sandbox');
-  if (cb) cb.classList.toggle('selected', gameMode === 'course');
-}
-
 // --- course helpers ---------------------------------------------------------
 
 function inRegion(r) {
@@ -193,22 +150,45 @@ function inRegion(r) {
   return p.x >= r.minX && p.x <= r.maxX && p.z >= r.minZ && p.z <= r.maxZ && p.y >= r.minY - 1.2 && p.y <= r.maxY + 1.2;
 }
 
-function playerInHazard() {
-  const a = player.getAABB();
-  for (let x = Math.floor(a.minX); x <= Math.floor(a.maxX); x++)
-    for (let y = Math.floor(a.minY); y <= Math.floor(a.maxY); y++)
-      for (let z = Math.floor(a.minZ); z <= Math.floor(a.maxZ); z++) {
-        const b = world.getBlock(x, y, z);
-        if (isLava(b) || isWater(b)) return true; // lava or deep water = death
-      }
-  return false;
-}
-
 function respawnCheckpoint() {
   const cp = course.checkpoints[courseState.currentCheckpoint];
   player.position = { x: cp.x, y: cp.y, z: cp.z };
   player.velocity = { x: 0, y: 0, z: 0 };
+  courseState.inLavaPrev = false;
   ui.flash('重生 · 检查点 ' + courseState.currentCheckpoint);
+}
+
+function applyLavaHit() {
+  const cs = courseState;
+  cs.lavaStrikes += 1;
+  player.health = Math.max(0, player.health - 1);
+  cs.healAt.push(cs.healClock + LAVA_HEAL_SEC);
+  cs.safeTimer = 0;
+  ui.flash('岩浆灼伤 · ' + cs.lavaStrikes + '/' + LAVA_MAX_STRIKES);
+  ui.updateCourseVitals(player.health, COURSE_HP, cs.lavaStrikes, LAVA_MAX_STRIKES);
+  if (cs.lavaStrikes >= LAVA_MAX_STRIKES) {
+    ui.flash('连续掉入岩浆三次 · 重新开始');
+    restartCourse();
+    return true;
+  }
+  return false;
+}
+
+function tickLavaHeals(dt) {
+  const cs = courseState;
+  cs.healClock += dt;
+  let healed = false;
+  while (cs.healAt.length && cs.healClock >= cs.healAt[0]) {
+    cs.healAt.shift();
+    if (player.health < COURSE_HP) {
+      player.health += 1;
+      healed = true;
+    }
+  }
+  if (healed) {
+    ui.flash('生命恢复');
+    ui.updateCourseVitals(player.health, COURSE_HP, cs.lavaStrikes, LAVA_MAX_STRIKES);
+  }
 }
 
 function courseTick(dt) {
@@ -222,10 +202,29 @@ function courseTick(dt) {
   }
   ui.updateCourseTimer(cs.elapsed);
 
-  // Hazards: void fall, lava, or deep water -> respawn at last checkpoint.
-  if (player.position.y < course.voidY || playerInHazard()) {
+  // Void still fails the current attempt; water never restarts.
+  if (player.position.y < course.voidY) {
     respawnCheckpoint();
     return;
+  }
+
+  tickLavaHeals(dt);
+
+  const inLava = !!player.inLava;
+  if (inLava && !cs.inLavaPrev) {
+    if (applyLavaHit()) return;
+  }
+  cs.inLavaPrev = inLava;
+
+  // Consecutive lava count resets after standing safely on solid ground.
+  if (!inLava && player.onGround && !player.inWater) {
+    cs.safeTimer += dt;
+    if (cs.safeTimer >= LAVA_SAFE_RESET && cs.lavaStrikes > 0) {
+      cs.lavaStrikes = 0;
+      ui.updateCourseVitals(player.health, COURSE_HP, 0, LAVA_MAX_STRIKES);
+    }
+  } else if (inLava) {
+    cs.safeTimer = 0;
   }
 
   // Advance checkpoints.
@@ -251,12 +250,15 @@ function courseTick(dt) {
 }
 
 function restartCourse() {
-  courseState = { started: false, elapsed: 0, currentCheckpoint: 0, finished: false };
+  courseState = freshCourseState();
   player.position = { x: course.spawn.x, y: course.spawn.y, z: course.spawn.z };
   player.velocity = { x: 0, y: 0, z: 0 };
   player.yaw = 0; player.pitch = 0;
+  player.health = COURSE_HP;
+  player.flying = false;
   ui.updateCourseTimer(0);
   ui.setCheckpointText(0, course.checkpoints.length - 1);
+  ui.updateCourseVitals(COURSE_HP, COURSE_HP, 0, LAVA_MAX_STRIKES);
   syncControls();
   controls.beginPlay();
 }
@@ -264,25 +266,7 @@ function restartCourse() {
 // --- reset / hooks ----------------------------------------------------------
 
 function doReset() {
-  if (gameMode === 'course') { restartCourse(); return; }
-  clearSave();
-  world.clearAll();
-  inventory.clear();
-  inventory.add(ITEM.BREAD, STARTING_BREAD);
-  ui.setHotbar(new Array(9).fill(null), 0);
-  ui.autoAssign(ITEM.BREAD);
-  ui.refreshHotbar();
-  dayTime = 0.28;
-  const sh = world.surfaceHeight(8, 8);
-  player.position = { x: 8.5, y: sh + 2, z: 8.5 };
-  player.velocity = { x: 0, y: 0, z: 0 };
-  player.yaw = 0; player.pitch = 0;
-  player.flying = false;
-  player.resetStats();
-  controls.dead = false;
-  controls.inventoryOpen = false;
-  primeChunks();
-  ui.flash('世界已重置');
+  restartCourse();
 }
 
 function onCourseRestart() { restartCourse(); }
@@ -290,19 +274,12 @@ function onCourseMenu() { ui.setMode('start'); }
 
 // --- init -------------------------------------------------------------------
 
-gameMode = loadMode();
-if (gameMode === 'course') startCourse(); else startSandbox();
+startCourse();
 
 controls = new Controls(camera, player, world, renderer.domElement, ui, inventory, {
   onReset: doReset, onCourseRestart, onCourseMenu,
 });
 syncControls();
-updateModeButtons();
-
-const modeSandboxBtn = document.getElementById('modeSandbox');
-if (modeSandboxBtn) modeSandboxBtn.addEventListener('click', () => switchGameMode('sandbox'));
-const modeCourseBtn = document.getElementById('modeCourse');
-if (modeCourseBtn) modeCourseBtn.addEventListener('click', () => switchGameMode('course'));
 
 // --- day/night --------------------------------------------------------------
 
@@ -323,8 +300,8 @@ function updateDayNight() {
   sun.intensity = Math.max(0, elev) * 0.9 + 0.05;
   // Course mode keeps a higher ambient floor so the large map stays navigable
   // at night (aided by lamp/glowstone point lights).
-  const ambientFloor = gameMode === 'course' ? 0.4 : 0.18;
-  const hemiFloor = gameMode === 'course' ? 0.4 : 0.2;
+  const ambientFloor = 0.4;
+  const hemiFloor = 0.4;
   ambient.intensity = ambientFloor + brightness * 0.4;
   hemi.intensity = hemiFloor + brightness * 0.5;
 
@@ -334,17 +311,6 @@ function updateDayNight() {
   scene.background = tmpColor.clone();
   if (scene.fog) scene.fog.color.copy(tmpColor);
 }
-
-// --- save (sandbox only) ----------------------------------------------------
-
-function save_() {
-  if (gameMode !== 'sandbox' || !world) return;
-  writeSave(buildSaveData(world, player, dayTime, inventory, ui));
-  world.dirty = false;
-}
-setInterval(save_, 10000);
-window.addEventListener('beforeunload', save_);
-document.addEventListener('visibilitychange', () => { if (document.hidden) save_(); });
 
 // --- resize -----------------------------------------------------------------
 
@@ -366,16 +332,9 @@ function animate() {
   const playing = controls.locked && !controls.inventoryOpen && !controls.dead && !controls.won;
 
   if (playing) {
-    dayTime = (dayTime + dt / DAY_LENGTH) % 1; // day/night runs in both modes
-    if (gameMode === 'sandbox') {
-      player.update(dt, world, controls.input);
-      player.survivalTick(dt, controls.input);
-      if (player.lastFallDamage > 0) ui.flash('摔伤 -' + player.lastFallDamage);
-      if (player.health <= 0) controls.die();
-    } else {
-      player.update(dt, world, controls.input);
-      courseTick(dt);
-    }
+    dayTime = (dayTime + dt / DAY_LENGTH) % 1;
+    player.update(dt, world, controls.input);
+    courseTick(dt);
   }
 
   camera.position.set(player.position.x, player.position.y + EYE_HEIGHT, player.position.z);
@@ -383,21 +342,9 @@ function animate() {
 
   world.update(player.position.x, player.position.z);
   world.processMeshQueue(2);
-
-  if (playing && gameMode === 'sandbox') {
-    const r = controls.raycast();
-    if (r) {
-      highlight.position.set(r.hit.x + 0.5, r.hit.y + 0.5, r.hit.z + 0.5);
-      highlight.visible = true;
-    } else {
-      highlight.visible = false;
-    }
-  } else {
-    highlight.visible = false;
-  }
+  highlight.visible = false;
 
   updateDayNight();
-  if (gameMode === 'sandbox') ui.updateStats(player.health, player.hunger);
   ui.updateFps(dt);
   renderer.render(scene, camera);
 }
@@ -409,9 +356,7 @@ window.__game = {
   get inventory() { return inventory; },
   get course() { return course; },
   get courseState() { return courseState; },
-  get gameMode() { return gameMode; },
   ui, controls,
-  switchGameMode,
   getDayTime: () => dayTime,
 };
 

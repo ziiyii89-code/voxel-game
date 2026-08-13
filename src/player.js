@@ -1,7 +1,7 @@
 // Player physics: gravity, jumping, AABB collision against solid blocks, and a
 // fly/noclip toggle. The player position is the centre of the feet; the AABB
 // extends upward by PLAYER_HEIGHT.
-import { isSolid, isIce, isClimbable } from './blocks.js';
+import { isSolid, isIce, isClimbable, isWater, isLava } from './blocks.js';
 
 export const PLAYER_HALF = 0.3;     // half width/depth
 const PLAYER_HEIGHT = 1.8;   // total height
@@ -19,6 +19,10 @@ const MAX_FALL = 60;
 const ICE_ACCEL = 0.12;      // how fast velocity approaches wish speed on ice
 const CLIMB_UP = 4.5;        // ladder climb-up speed
 const CLIMB_DOWN = 3.0;      // ladder slide-down speed
+const SWIM_UP = 5.2;         // swim-up speed while holding jump
+const SWIM_DOWN = 3.2;
+const SWIM_MAX_FALL = 2.4;   // sink speed cap in water
+const SWIM_SPEED = 3.2;      // horizontal swim speed
 
 export const HEALTH_MAX = 20;
 export const HUNGER_MAX = 20;
@@ -53,6 +57,8 @@ export class Player {
     // Reported once per landing so callers (HUD) can react.
     this.lastFallDamage = 0;
     this.onLadder = false;
+    this.inWater = false;
+    this.inLava = false;
   }
 
   toggleFly() {
@@ -76,7 +82,14 @@ export class Player {
     }
 
     // Forward is -Z when yaw = 0 (Three.js convention).
-    const speed = (this.flying ? FLY_SPEED : WALK_SPEED) * (input.sprint ? SPRINT_MULT : 1);
+    this.inWater = !this.flying && this._touchingWater(world);
+    this.inLava = !this.flying && this._touchingLava(world);
+    const inFluid = this.inWater || this.inLava;
+    const speed = this.flying
+      ? FLY_SPEED * (input.sprint ? SPRINT_MULT : 1)
+      : inFluid
+        ? SWIM_SPEED
+        : WALK_SPEED * (input.sprint ? SPRINT_MULT : 1);
     const wishX = (mf * -sin + ms * cos) * speed;
     const wishZ = (mf * -cos - ms * sin) * speed;
 
@@ -103,6 +116,15 @@ export class Player {
       // On a ladder: climb up while holding forward/jump, otherwise slide down.
       if (input.jump || input.forward) this.velocity.y = CLIMB_UP;
       else this.velocity.y = -CLIMB_DOWN;
+    } else if (this.inWater || this.inLava) {
+      // Swim: jump/forward rises, Shift sinks, otherwise drift slowly down.
+      if (input.jump || input.forward) this.velocity.y = SWIM_UP;
+      else if (input.down) this.velocity.y = -SWIM_DOWN;
+      else {
+        this.velocity.y -= GRAVITY * 0.12 * dt;
+        if (this.velocity.y < -SWIM_MAX_FALL) this.velocity.y = -SWIM_MAX_FALL;
+        if (this.velocity.y > SWIM_UP) this.velocity.y = SWIM_UP;
+      }
     } else {
       this.velocity.y -= GRAVITY * dt;
       if (this.velocity.y < -MAX_FALL) this.velocity.y = -MAX_FALL;
@@ -163,6 +185,30 @@ export class Player {
       isIce(world.getBlock(Math.floor(p.x - PLAYER_HALF), y, Math.floor(p.z + PLAYER_HALF))) ||
       isIce(world.getBlock(Math.floor(p.x + PLAYER_HALF), y, Math.floor(p.z + PLAYER_HALF)))
     );
+  }
+
+  _touchingLava(world) {
+    const a = this.getAABB();
+    for (let y = Math.floor(a.minY); y <= Math.floor(a.maxY); y++) {
+      for (let z = Math.floor(a.minZ); z <= Math.floor(a.maxZ); z++) {
+        for (let x = Math.floor(a.minX); x <= Math.floor(a.maxX); x++) {
+          if (isLava(world.getBlock(x, y, z))) return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  _touchingWater(world) {
+    const a = this.getAABB();
+    for (let y = Math.floor(a.minY); y <= Math.floor(a.maxY); y++) {
+      for (let z = Math.floor(a.minZ); z <= Math.floor(a.maxZ); z++) {
+        for (let x = Math.floor(a.minX); x <= Math.floor(a.maxX); x++) {
+          if (isWater(world.getBlock(x, y, z))) return true;
+        }
+      }
+    }
+    return false;
   }
 
   // Does the player's body overlap a climbable (ladder) block?
