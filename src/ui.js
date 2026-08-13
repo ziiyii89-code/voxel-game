@@ -27,6 +27,7 @@ export class UI {
     this.coursePanel = document.getElementById('coursePanel');
     this.courseTimerEl = document.getElementById('courseTimer');
     this.courseCheckpointEl = document.getElementById('courseCheckpoint');
+    this.lavaStrikeEl = document.getElementById('lavaStrikes');
     this.winOverlay = document.getElementById('win');
     this.winTimeEl = document.getElementById('winTime');
     this.winBestEl = document.getElementById('winBest');
@@ -175,9 +176,21 @@ export class UI {
   // Toggle between sandbox HUD (stats + hotbar) and course HUD (timer panel).
   setCourseHud(on) {
     this.courseHud = on;
-    if (this.statsEl) this.statsEl.classList.toggle('hidden', on);
     if (this.hotbarEl) this.hotbarEl.classList.toggle('hidden', on);
     if (this.coursePanel) this.coursePanel.classList.toggle('hidden', !on);
+    const hunger = document.getElementById('hungerStat');
+    if (hunger) hunger.classList.toggle('hidden', on);
+    if (this.statsEl) this.statsEl.classList.toggle('hidden', !on);
+  }
+
+  updateCourseVitals(health, maxHp, strikes, maxStrikes) {
+    this.updateStats(health, 0);
+    if (this.healthFill && maxHp > 0) {
+      this.healthFill.style.width = (Math.max(0, Math.min(maxHp, health)) / maxHp * 100) + '%';
+    }
+    if (this.lavaStrikeEl) {
+      this.lavaStrikeEl.textContent = '岩浆 ' + strikes + '/' + maxStrikes;
+    }
   }
 
   static formatTime(sec) {
