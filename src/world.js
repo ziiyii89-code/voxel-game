@@ -212,18 +212,25 @@ export class World {
     const pcz = Math.floor(playerZ / CHUNK_SIZE);
     const R = this.renderDistance;
 
-    // Ensure data for the visible range plus a one-chunk border so boundary
-    // faces are culled correctly.
-    for (let dz = -R - 1; dz <= R + 1; dz++) {
-      for (let dx = -R - 1; dx <= R + 1; dx++) {
-        this.ensureChunk(pcx + dx, pcz + dz);
+    let minCx = pcx - R - 1, maxCx = pcx + R + 1;
+    let minCz = pcz - R - 1, maxCz = pcz + R + 1;
+    if (this.course && this.course.bounds) {
+      const b = this.course.bounds;
+      minCx = Math.max(minCx, Math.floor(b.minX / CHUNK_SIZE) - 1);
+      maxCx = Math.min(maxCx, Math.floor(b.maxX / CHUNK_SIZE) + 1);
+      minCz = Math.max(minCz, Math.floor(b.minZ / CHUNK_SIZE) - 1);
+      maxCz = Math.min(maxCz, Math.floor(b.maxZ / CHUNK_SIZE) + 1);
+    }
+
+    for (let cz = minCz; cz <= maxCz; cz++) {
+      for (let cx = minCx; cx <= maxCx; cx++) {
+        this.ensureChunk(cx, cz);
       }
     }
 
-    // Queue meshing/adding for chunks within render distance.
-    for (let dz = -R; dz <= R; dz++) {
-      for (let dx = -R; dx <= R; dx++) {
-        const chunk = this.getChunk(pcx + dx, pcz + dz);
+    for (let cz = Math.max(minCz, pcz - R); cz <= Math.min(maxCz, pcz + R); cz++) {
+      for (let cx = Math.max(minCx, pcx - R); cx <= Math.min(maxCx, pcx + R); cx++) {
+        const chunk = this.getChunk(cx, cz);
         if (chunk && !chunk.group.parent) {
           this.scene.add(chunk.group);
           if (chunk.needsMesh) this.meshQueue.push(chunk);

@@ -5,7 +5,7 @@ import * as THREE from 'three';
 import { BLOCK, isAir, isOpaque, isLiquid, tileFor, tileUV } from './blocks.js';
 
 export const CHUNK_SIZE = 16;
-export const WORLD_HEIGHT = 64;
+export const WORLD_HEIGHT = 128; // tall world for the vertical parkour course
 
 // Face definitions: direction offset, the 4 corner positions (unit cube) and
 // the outward normal. Corner order pairs with UV order [(0,0)(1,0)(1,1)(0,1)].

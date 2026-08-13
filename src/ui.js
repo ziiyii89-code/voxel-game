@@ -204,8 +204,11 @@ export class UI {
     if (this.courseTimerEl) this.courseTimerEl.textContent = '⏱ ' + UI.formatTime(sec);
   }
 
-  setCheckpointText(current, total) {
-    if (this.courseCheckpointEl) this.courseCheckpointEl.textContent = '检查点 ' + current + '/' + total;
+  setCheckpointText(current, total, name) {
+    if (this.courseCheckpointEl) {
+      const label = name ? ('检查点 ' + current + '/' + total + ' · ' + name) : ('检查点 ' + current + '/' + total);
+      this.courseCheckpointEl.textContent = label;
+    }
   }
 
   checkpointToast() {

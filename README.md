@@ -1,148 +1,111 @@
-# 体素世界 · Voxel Game
+# 跑酷迷宫 · Voxel Parkour
 
-A Minecraft-like voxel game that runs entirely in the browser. Built with
-vanilla JavaScript + [Three.js](https://threejs.org/) loaded from a CDN via an
-import map — **no build step required**. Just serve the folder and open it.
+A browser voxel **parkour + maze** game. Vanilla JavaScript +
+[Three.js r160](https://threejs.org/) from a CDN import map — **no build step**.
+Serve the folder and open it.
 
 ## Run it
 
 ```bash
 cd /Users/wangziyi/Projects/voxel-game
-python3 -m http.server 8000
+python3 -m http.server 8000 --bind 127.0.0.1
 ```
 
-Then open <http://localhost:8000> in a modern browser (Chrome / Edge / Firefox /
-Safari), pick a mode (**沙盒模式** or **跑酷迷宫**) and click **点击开始** to lock
-the pointer and play. The chosen mode is remembered.
+Then open <http://localhost:8000> in Chrome / Edge / Firefox / Safari and click
+**点击开始** (hard-refresh if you still see an old map). The pointer locks to
+the game canvas.
 
-> Any static file server works (e.g. `npx serve`). Opening `index.html` via the
-> `file://` protocol will **not** work because ES modules / import maps require
-> `http(s)`.
+> Opening `index.html` via `file://` will **not** work — ES modules need `http(s)`.
 
-## Controls
+## How to play
 
-| Key / Action          | Effect                                            |
-| --------------------- | ------------------------------------------------- |
-| `WASD`                | Move                                              |
-| Mouse                 | Look around                                        |
-| `Space`               | Jump                                              |
-| `Shift`               | Sprint / descend while flying                      |
-| Left click            | Break block (drops a material into your inventory) |
-| Right click           | Place the active block (consumes 1) / eat food     |
-| `1`–`9` / mouse wheel  | Select active hotbar slot                          |
-| `E`                   | Open / close the inventory (frees the cursor)      |
-| `F` / double `Space`  | Toggle fly / noclip                                |
-| `R`                   | Reset the world (and inventory + stats)            |
-| `Esc`                 | Release the mouse / close the inventory            |
+This is **course-only**. Cross a compact vertical course from the emerald
+**START** plaza to the diamond **FINISH** beacon as fast as you can. The timer
+starts on your first move; a **通关！** screen shows your time and best time
+(`localStorage`).
 
-### 跑酷迷宫 (Parkour + Maze course)
+| Key / Action | Effect |
+| --- | --- |
+| `WASD` | Move. In water or lava, **W** also swims up |
+| Mouse | Look |
+| `Space` | Jump / swim up |
+| `Shift` | Sprint on land / sink in fluid |
+| Vine / ladder | Hold **W** or **Space** to climb |
+| `R` | Restart the whole run from spawn |
+| `Esc` | Release the mouse |
 
-A separate, timed obstacle course set inside a **large explorable map**,
-selectable from the start screen (the sandbox is untouched). Pick **跑酷迷宫**
-before **点击开始**.
+Fly, break, and place are disabled. There is no sandbox mode.
 
-- **The map**: a bounded ~192×192 world with real terrain relief and varied
-  biomes — grassy plains, forests (oak + birch), a river/lake, beaches, hills,
-  and snowy mountains — scattered with trees, flowers, tall grass, rocks and
-  lamp posts, plus built landmarks (a start plaza & gate, a village of huts, a
-  fenced hedge-maze garden, and a finish castle with a beacon). Day/night runs;
-  lamps/glowstone keep it readable at night.
-- **Goal**: cross the whole map from the emerald **START** plaza (west) to the
-  diamond/glowstone **FINISH** beacon atop the castle (east), as fast as you
-  can. A timer starts on your first move; a **通关！** screen shows your time and
-  best time (persisted to `localStorage`).
-- **The route (woven through the world)**: START plaza → cliff parkour over a
-  **lava ravine** → **stepping stones** across the lake → **village-rooftop**
-  parkour → a real **hedge MAZE** → a lava-gap ascent + **ladder** climb →
-  final **castle** beacon.
-- **Checkpoints** (emerald pads with glowstone posts) between zones: dying sends
-  you back to the last checkpoint, not the start. A "检查点 ✔" toast confirms it.
-- **Hazards**: falling into the **void**, or touching **lava** or **deep water**
-  = instant death → respawn at the last checkpoint.
-- Block break/place and fly/noclip are disabled here; the survival/hunger HUD is
-  hidden in favour of the timer + checkpoint panel.
-- Ladder tip: stand against the ladder and hold **W / Space** to climb.
-- `R` restarts the run; the win screen offers **重玩** / **返回菜单**.
+### Hazards
 
-**Correctness (verified in code, `src/course.js` `verify`)**: the hedge maze is
-randomized-DFS generated and **BFS-confirmed solvable**; every required jump's
-horizontal gap is asserted `<=` the player's max jumpable distance computed from
-the exact `player.js` physics constants (checked at generation — an out-of-budget
-jump fails the check).
+- **Water**: you can swim (jump/W up, Shift down). Water **never** restarts the
+  run — climb or swim back yourself.
+- **Lava**: you can swim and climb out the same way. **Entering** lava (edge
+  trigger, not while standing in it) costs **1 of 3 hearts**. **3 consecutive**
+  lava falls restart the whole run from spawn. The consecutive counter resets
+  after ~1.5s on solid non-lava ground. Each heart regenerates after **120s**,
+  independently.
+- **Void**: falling below the course respawns at the last **checkpoint**.
 
-**Correctness guarantees** (verified in code at generation time, see
-`src/course.js` `verify`): the maze is generated with randomized DFS and
-**BFS-confirmed solvable**; every required parkour jump's horizontal gap is
-asserted `<=` the player's max jumpable distance, which is computed from the
-exact physics constants in `player.js` (jump velocity, gravity, sprint speed).
+### The course (layered, hard)
 
-### Survival & inventory (沙盒模式)
+A bounded **80×80** map, **128** blocks tall. No open plains — the route is
+built as stacked, themed structures with real height changes (look **down** a
+lava shaft, look **up** from a cavern pit).
 
-- Breaking a block drops a material (grass → 泥土, stone → 石头, leaves → 苹果/树叶
-  occasionally, etc.) that is collected into your **inventory**.
-- **Placing consumes** one of that block from the inventory. If a slot is empty
-  you get a "材料不足" hint and nothing is placed.
-- The bottom **hotbar** shows owned items with live counts and greys out empty
-  slots. Open the full **背包 (E)** to see every stack and click an item to drop
-  it into the currently selected hotbar slot.
-- **生命 (health)** and **饥饿 (hunger)** bars sit above the hotbar. Hunger drains
-  over time (faster when sprinting / jumping / breaking). High hunger slowly
-  **regenerates** health; zero hunger **starves** you.
-- **Fall damage** applies beyond ~3.5 blocks of falling.
-- **Food**: start with a few 面包 (bread); 苹果 (apples) drop from leaves. With a
-  food item selected, **right-click to eat** and restore hunger.
-- **Death & respawn**: at 0 health a "你死了" screen appears; press **重生** to
-  respawn at the world spawn with full health/hunger (your inventory is kept).
+1. **熔岩门 Ember Gate** — obsidian/gold plaza, warm-up jumps over a lava canal
+2. **灰烬之塔 Ash Spire** — spiral parkour up a hollow tower (stained glass,
+   quartz pillars, look-down hole over magma)
+3. **水晶群岛 Crystal Archipelago** — floating islands, 1-wide ice beams, max
+   jump gaps, exposure
+4. **深渊迷宫 The Hollow** — spiral descent well, then a **BFS-verified**
+   carved-stone cavern maze (swim-out water cistern; vines if you miss a pad)
+5. **彩窗堡 Glass Keep** — stained-glass hall, quartz colonnade, rooftop beams
+6. **天空圣殿 Sky Sanctum** — exposed sky ascent to a prismarine temple and the
+   finish beacon
+
+Emerald checkpoints sit between zones. Narrow beams and gaps sit near the
+player’s jump budget (sprint jump, small margin) — every required jump is
+**asserted** from `player.js` physics constants at generation time.
+
+## Correctness
+
+Logged as `course.verify` (also `window.__game.course.verify`):
+
+- Maze: randomized DFS, **BFS-confirmed solvable**
+- Jumps: each required gap `<=` `jumpBudget()` from gravity / jump speed / sprint
+- `sequenceReachable` is true only if both pass
+
+Heals can be fast-forwarded in the console with `window.__game.skipHeal(120)`.
 
 ## Features
 
-- **Streaming chunk terrain** (16×16 columns) generated with a self-contained
-  Perlin noise implementation: hills, grass/dirt/stone/bedrock layering, sandy
-  beaches, water at sea level, and scattered trees. Chunks load/unload around
-  the player based on render distance.
-- **First-person controls** with pointer lock, gravity, jumping, AABB collision,
-  and a fly/noclip toggle.
-- **Block breaking & placing** via a voxel ray cast, with a wireframe highlight
-  on the targeted block. Placement is blocked inside the player.
-- **9 block types** (grass, dirt, stone, wood, planks, leaves, sand, glass,
-  water) with procedurally generated canvas textures and a hotbar UI.
-- **Resource-based inventory**: breaking yields items, placing consumes them, a
-  dynamic hotbar with counts, and an `E` inventory grid for assigning slots.
-- **Survival**: health + hunger bars, hunger drain, health regen/starvation,
-  fall damage, edible food (bread/apple), and a death/respawn flow.
-- **Day/night cycle**: a moving sun, changing ambient light, and a sky colour
-  that transitions through sunset tones (~3 minute cycle).
-- **Save/load** to `localStorage`: player edits, position, time of day,
-  inventory, hotbar layout, and health/hunger are auto-saved (every 10s and on
-  unload) and restored on refresh. `R` resets everything.
-- **Performance**: per-chunk merged `BufferGeometry` with hidden-face culling
-  between adjacent solid blocks; separate opaque / alpha-tested / water passes;
-  capped per-frame chunk meshing.
+- Streaming 16×16 chunks, hidden-face culling, opaque / alpha-test / water passes
+- Course bounds clamp chunk loading so the tall world does not hang on startup
+- Day/night cycle; glowstone / lamps / a few point lights
+- Procedural texture atlas (obsidian, quartz, crystals, stained glass, vines,
+  magma, prismarine, wool, …)
 
 ## Project structure
 
 ```
-index.html        Import map, HUD/overlay markup and styling, app bootstrap
+index.html        Import map, HUD/overlay markup and styling
 src/
-  main.js         App entry: renderer, scene, lights, day/night, loop, autosave
-  world.js        Chunk storage, terrain generation, streaming, block get/set
-  chunk.js        Per-chunk block data + face-culled mesh building
-  blocks.js       Block definitions + procedural texture atlas (env + course blocks)
-  items.js        Item defs (block + food), drop tables, item icons
-  inventory.js    Item-stack inventory (add/remove/persist)
-  course.js       Parkour+maze course generator + solvability/jump verification
-  noise.js        Seeded Perlin noise (2D/3D + fBm)
-  player.js       Physics, collision, fly/noclip, health/hunger, ice/ladder
-  controls.js     Pointer lock, input, ray cast, break/place/eat, modes, win
-  ui.js           Crosshair, hotbar, stat bars, inventory grid, course HUD, overlays
-  storage.js      localStorage save/load + mode + best-time helpers
+  main.js         Renderer, lights, course loop (timer / lava lives / finish)
+  world.js        Chunks, streaming, course fill
+  chunk.js        Block data + face-culled meshes (WORLD_HEIGHT 128)
+  blocks.js       Block defs + procedural atlas
+  course.js       Vertical parkour+maze generator + verify
+  player.js       Physics, swim (water + lava), climb
+  controls.js     Pointer lock on the renderer canvas, input (no break/place)
+  ui.js           HUD, timer, hearts, win overlay
+  storage.js      Best-time localStorage
+  items.js / inventory.js   Unused in course play (ok to keep)
+  noise.js        Seeded Perlin
 ```
 
-## Notes / limitations
+## Notes
 
-- The world is effectively infinite horizontally but capped at 64 blocks tall.
-- Meshing is per-chunk with face culling (not full greedy meshing); render
-  distance is tuned for a smooth framerate on typical hardware. You can adjust
-  `world.renderDistance` in `src/world.js`.
-- `localStorage` stores individual edited blocks, so very large builds will grow
-  the save; use `R` to reset if needed.
+- World height is 128 (needed by the vertical course). Horizontal map is 80×80.
+- Render distance is tuned in `src/main.js` (`world.renderDistance`).
+- Best time is stored separately from any leftover sandbox save keys.
