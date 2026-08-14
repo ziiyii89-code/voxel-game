@@ -2,10 +2,10 @@
 // Meshing culls hidden faces between adjacent solid blocks and merges all
 // visible faces into a few BufferGeometry meshes (opaque / transparent / water).
 import * as THREE from 'three';
-import { BLOCK, isAir, isOpaque, isLiquid, tileFor, tileUV } from './blocks.js';
+import { BLOCK, isAir, isOpaque, isLiquid, isClimbable, tileFor, tileUV, climbWallDir } from './blocks.js';
 
 export const CHUNK_SIZE = 16;
-export const WORLD_HEIGHT = 64;
+export const WORLD_HEIGHT = 128; // tall world for the vertical parkour course
 
 // Face definitions: direction offset, the 4 corner positions (unit cube) and
 // the outward normal. Corner order pairs with UV order [(0,0)(1,0)(1,1)(0,1)].
@@ -79,6 +79,13 @@ export class Chunk {
           const gx = baseX + x;
           const gz = baseZ + z;
 
+          // Ladders/vines are a thin plane on the supporting wall, not a cube
+          // the player camera would clip through.
+          if (isClimbable(id)) {
+            Chunk._emitClimbPlane(target, world, x, y, z, gx, gz, id);
+            continue;
+          }
+
           for (let f = 0; f < FACES.length; f++) {
             const face = FACES[f];
             const nx = gx + face.dir[0];
@@ -112,6 +119,41 @@ export class Chunk {
       if (this.meshes[key]) this.group.add(this.meshes[key]);
     }
     this.needsMesh = false;
+  }
+
+  static _emitClimbPlane(target, world, lx, ly, lz, gx, gz, id) {
+    const wall = climbWallDir(world, gx, ly, gz);
+    const inset = 0.08;
+    const pad = 0.06;
+    let corners;
+    let normal;
+    if (wall.dx === -1) {
+      const x = inset;
+      corners = [[x, 0, pad], [x, 0, 1 - pad], [x, 1, 1 - pad], [x, 1, pad]];
+      normal = [1, 0, 0];
+    } else if (wall.dx === 1) {
+      const x = 1 - inset;
+      corners = [[x, 0, 1 - pad], [x, 0, pad], [x, 1, pad], [x, 1, 1 - pad]];
+      normal = [-1, 0, 0];
+    } else if (wall.dz === -1) {
+      const z = inset;
+      corners = [[1 - pad, 0, z], [pad, 0, z], [pad, 1, z], [1 - pad, 1, z]];
+      normal = [0, 0, 1];
+    } else {
+      const z = 1 - inset;
+      corners = [[pad, 0, z], [1 - pad, 0, z], [1 - pad, 1, z], [pad, 1, z]];
+      normal = [0, 0, -1];
+    }
+    const uv = tileUV(tileFor(id, 'side'));
+    const vCount = target.pos.length / 3;
+    for (let c = 0; c < 4; c++) {
+      const p = corners[c];
+      target.pos.push(lx + p[0], ly + p[1], lz + p[2]);
+      target.norm.push(normal[0], normal[1], normal[2]);
+      const [uu, vv] = UV_ORDER[c];
+      target.uv.push(uu ? uv.u1 : uv.u0, vv ? uv.v1 : uv.v0);
+    }
+    target.idx.push(vCount, vCount + 1, vCount + 2, vCount, vCount + 2, vCount + 3);
   }
 
   _makeMesh(buf, material) {

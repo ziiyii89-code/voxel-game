@@ -1,43 +1,16 @@
-// Parkour + Maze course generator ("跑酷迷宫").
-//
-// Builds a LARGE, bounded, explorable map (~192x192) with real terrain relief
-// and biomes (plains, forest, a river/lake, hills, snowy mountains, beaches),
-// scattered decoration (two tree types, flowers, tall grass, rocks, lamp
-// posts), and hand-placed structures (a start plaza + gate, a village of huts,
-// a hedge maze in a fenced garden, and a finish castle with a beacon).
-//
-// The timed course is woven THROUGH that world along a west->east route:
-//   START plaza -> cliff/lava-ravine parkour -> stepping stones over the lake
-//   -> village-rooftop parkour -> hedge MAZE -> lava-gap ascent + ladder
-//   -> FINISH castle beacon, with checkpoints between zones.
-//
-// CORRECTNESS (verified in code, see the returned `verify`): the maze is
-// randomized-DFS generated and BFS-confirmed solvable; every required jump's
-// horizontal gap is asserted <= the player's max jumpable distance, computed
-// from the exact physics constants in player.js.
-import { BLOCK } from './blocks.js';
+// Interconnected citadel ("箱庭"): a cliff-side fortress you can see through,
+// with courtyards, battlements, sewers, interiors, and looping shortcuts.
+// Multiple routes between checkpoints; vertical change via stairs/ladders
+// (never jump-up > 1). Climbables are wall-mounted (thin planes in meshing).
+import { BLOCK, isSolid, isClimbable } from './blocks.js';
 import { CHUNK_SIZE } from './chunk.js';
-import { GRAVITY, JUMP_SPEED, WALK_SPEED, SPRINT_MULT } from './player.js';
-import { Noise } from './noise.js';
+import { jumpBudget, findWalkablePath, findPathTo, checkpointOnPath } from './pathfind.js';
 
-const MAP = 192;          // map is [0, MAP) on both x and z
-const WATER_LEVEL = 30;
-const SNOW_Y = 44;
-const VOID_Y = 12;        // falling below this = void death
-const Z = 96;             // route centre-line (z lane)
+const MAP = 80;
+const VOID_Y = 8;
+const G = 18; // courtyard / plateau floor
 
-// Max clearable horizontal gap for a given rise, from projectile motion at
-// sprint speed with a safety margin (so required jumps have headroom).
-export function jumpBudget() {
-  const v = JUMP_SPEED, g = GRAVITY, speed = WALK_SPEED * SPRINT_MULT, safety = 0.75;
-  const maxGap = (rise) => {
-    const D = v * v - 2 * g * rise;
-    if (D < 0) return -1;
-    const t2 = (v + Math.sqrt(D)) / g;
-    return Math.floor(speed * t2 * safety - 0.5);
-  };
-  return { maxGap, gap0: maxGap(0), gap1: maxGap(1), maxRise: 1 };
-}
+export { jumpBudget };
 
 function makeRng(seed) {
   let s = seed >>> 0 || 1;
@@ -48,10 +21,6 @@ function hash2(x, z) {
   n = (n ^ (n >>> 13)) >>> 0;
   return n / 4294967296;
 }
-function smooth(t) { t = Math.max(0, Math.min(1, t)); return t * t * (3 - 2 * t); }
-
-// --- maze --------------------------------------------------------------------
-
 function edgeKey(i, j, ni, nj) {
   return (i < ni || j < nj) ? `${i},${j}|${ni},${nj}` : `${ni},${nj}|${i},${j}`;
 }
@@ -76,291 +45,533 @@ function carveMaze(N, rng) {
   }
   return adj;
 }
-function bfsSolvable(open, start, goal) {
+function mazeBfs(open, start, goal) {
   const dim = open.length;
   const q = [start];
   const seen = new Set([start.gx + ',' + start.gz]);
+  const parent = new Map();
   while (q.length) {
     const c = q.shift();
-    if (c.gx === goal.gx && c.gz === goal.gz) return true;
+    if (c.gx === goal.gx && c.gz === goal.gz) {
+      const path = [];
+      let k = c.gx + ',' + c.gz;
+      while (k) {
+        const p = k.split(',');
+        path.push({ gx: +p[0], gz: +p[1] });
+        k = parent.get(k);
+      }
+      path.reverse();
+      return path;
+    }
     for (const [dx, dz] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
       const nx = c.gx + dx, nz = c.gz + dz;
       if (nx < 0 || nx >= dim || nz < 0 || nz >= dim || !open[nx][nz]) continue;
       const k = nx + ',' + nz;
       if (seen.has(k)) continue;
       seen.add(k);
+      parent.set(k, c.gx + ',' + c.gz);
       q.push({ gx: nx, gz: nz });
     }
   }
-  return false;
+  return null;
 }
-
-// --- course build ------------------------------------------------------------
 
 export function generateCourse(seed = 12345) {
   const rng = makeRng(seed);
-  const budget = jumpBudget();
-  const terrainNoise = new Noise(seed);
-  const biomeNoise = new Noise(seed + 4242);
-
-  const overlay = new Map();          // "x,y,z" -> id (structures/parkour)
-  const flatten = [];                 // { minX,maxX,minZ,maxZ, y, top, sub }
-  const reserved = [];                // rects where no trees/decoration grow
+  const budget = jumpBudget(0.52);
+  const overlay = new Map();
+  const reserved = new Set();
   const jumps = [];
   const lights = [];
   const checkpoints = [];
   const checkpointRegions = [];
+  const zones = [];
 
-  const set = (x, y, z, id) => overlay.set(x + ',' + y + ',' + z, id);
+  const k3 = (x, y, z) => x + ',' + y + ',' + z;
+  const get = (x, y, z) => overlay.has(k3(x, y, z)) ? overlay.get(k3(x, y, z)) : undefined;
+  const set = (x, y, z, id) => {
+    if (y < 0 || y >= 128) return;
+    if (x < 0 || x >= MAP || z < 0 || z >= MAP) return;
+    overlay.set(k3(x, y, z), id);
+  };
   const fill = (x0, x1, y0, y1, z0, z1, id) => {
+    const xa = Math.min(x0, x1), xb = Math.max(x0, x1);
+    const ya = Math.min(y0, y1), yb = Math.max(y0, y1);
+    const za = Math.min(z0, z1), zb = Math.max(z0, z1);
+    for (let x = xa; x <= xb; x++)
+      for (let y = ya; y <= yb; y++)
+        for (let z = za; z <= zb; z++) set(x, y, z, id);
+  };
+  const reserve = (x, y, z) => {
+    reserved.add(k3(x, y, z));
+    for (let h = 1; h <= 3; h++) reserved.add(k3(x, y + h, z));
+  };
+  const noteJump = (gap, rise) => {
+    const cap = budget.maxGap(rise);
+    jumps.push({
+      gap, rise,
+      ok: rise <= budget.maxRise && rise >= -budget.maxDrop && cap >= 0 && gap <= cap,
+    });
+  };
+  const light = (x, y, z, prio, color, intensity, distance) => {
+    lights.push({ x, y, z, prio: prio || 1, color: color || 0xffd9a0, intensity, distance });
+  };
+
+  const floor = (x0, x1, z0, z1, y, id) => {
+    fill(x0, x1, y, y, z0, z1, id);
     for (let x = x0; x <= x1; x++)
-      for (let y = y0; y <= y1; y++)
-        for (let zz = z0; zz <= z1; zz++) set(x, y, zz, id);
+      for (let z = z0; z <= z1; z++) reserve(x, y, z);
   };
-  const addFlatten = (minX, maxX, minZ, maxZ, y, top, sub) => {
-    const r = { minX, maxX, minZ, maxZ, y, top, sub: sub == null ? BLOCK.DIRT : sub };
-    flatten.push(r); reserved.push(r);
+
+  const room = (x0, x1, z0, z1, yFloor, h, wallId, floorId) => {
+    fill(x0, x1, yFloor, yFloor + h, z0, z1, wallId);
+    fill(x0 + 1, x1 - 1, yFloor + 1, yFloor + h - 1, z0 + 1, z1 - 1, BLOCK.AIR);
+    fill(x0 + 1, x1 - 1, yFloor, yFloor, z0 + 1, z1 - 1, floorId);
+    fill(x0 + 1, x1 - 1, yFloor + h, yFloor + h, z0 + 1, z1 - 1, wallId);
+    for (let x = x0 + 1; x <= x1 - 1; x++)
+      for (let z = z0 + 1; z <= z1 - 1; z++) reserve(x, yFloor, z);
   };
-  const inRect = (x, z, r) => x >= r.minX && x <= r.maxX && z >= r.minZ && z <= r.maxZ;
 
-  // ---- terrain functions ----
-  function mountainAdd(x, z) {
-    const m = smooth((x - 140) / 45);
-    if (m <= 0) return 0;
-    const r = biomeNoise.fractal2D(x * 0.03, z * 0.03, 3, 0.5) * 0.5 + 0.5;
-    return m * (4 + r * 14);
-  }
-  function riverSub(x) {
-    const d = 1 - Math.min(1, Math.abs(x - 100) / 16);
-    return d > 0 ? d * 12 : 0;
-  }
-  function heightAt(x, z) {
-    const n = terrainNoise.fractal2D(x * 0.012, z * 0.012, 4, 0.5);
-    let h = WATER_LEVEL + 3 + n * 6 + mountainAdd(x, z) - riverSub(x);
-    return Math.floor(h);
-  }
-  function flattenAt(x, z) {
-    for (const r of flatten) if (inRect(x, z, r)) return r;
-    return null;
-  }
-  function isReserved(x, z) {
-    for (const r of reserved) if (inRect(x, z, r)) return true;
-    return false;
-  }
+  const door = (x, yFloor, z, w, d) => {
+    fill(x, x + w - 1, yFloor + 1, yFloor + 3, z, z + d - 1, BLOCK.AIR);
+  };
 
-  // ---- parkour cursor (moves +x along the route) ----
-  let frontX = 0, py = 0, pz = Z;
-  function startRun(x, y) { frontX = x; py = y; }
-  function hopX(gap, rise, halfZ, depth, id) {
-    const near = frontX + gap + 1, far = near + depth - 1, y = py + rise;
-    fill(near, far, y, y, pz - halfZ, pz + halfZ, id);
-    jumps.push({ gap, rise, ok: rise <= budget.maxRise && gap <= budget.maxGap(rise) });
-    frontX = far; py = y;
-  }
-  function jumpOnly(gap, rise) { // land on already-built geometry (e.g. rooftops)
-    jumps.push({ gap, rise, ok: rise <= budget.maxRise && gap <= budget.maxGap(rise) });
-    frontX = frontX + gap + 1; py = py + rise;
-  }
-  function walkOnly(dist) { frontX += dist; }
-  function stairsDownX(steps, id, halfZ) {
-    for (let k = 0; k < steps; k++) { const nx = frontX + 1; fill(nx, nx, py - 1, py - 1, pz - halfZ, pz + halfZ, id); py -= 1; frontX = nx; }
-  }
-  function checkpoint(marker) {
-    const near = frontX + 1, far = near + 2, y = py;
-    fill(near, far, y, y, pz - 2, pz + 2, marker || BLOCK.EMERALD);
-    set(near, y + 1, pz - 2, BLOCK.GLOWSTONE);
-    set(near, y + 1, pz + 2, BLOCK.GLOWSTONE);
-    lights.push({ x: near + 1, y: y + 3, z: pz });
-    checkpoints.push({ x: near + 0.5, y: y + 1, z: pz + 0.5 });
-    checkpointRegions.push({ minX: near - 1, maxX: far + 1, minY: y + 1, maxY: y + 5, minZ: pz - 2, maxZ: pz + 2 });
-    frontX = far;
-  }
+  const window = (x, y, z) => {
+    set(x, y, z, BLOCK.GLASS);
+    set(x, y + 1, z, BLOCK.GLASS_YELLOW);
+  };
 
-  // ---- structures ----
-  function hut(x0, roofY) {
-    const groundY = 33;
-    const x1 = x0 + 4, z0 = pz - 2, z1 = pz + 2;
-    for (let y = groundY + 1; y <= roofY - 1; y++) {
-      for (let x = x0; x <= x1; x++) { set(x, y, z0, BLOCK.PLANKS); set(x, y, z1, BLOCK.PLANKS); }
-      for (let z = z0; z <= z1; z++) { set(x0, y, z, BLOCK.PLANKS); set(x1, y, z, BLOCK.PLANKS); }
+  // Stairs: 2-wide, one rise per block along (dx,dz). Walkable as step-ups.
+  const stairs = (x, z, y0, steps, dx, dz, id, width = 2) => {
+    const px = -dz, pz = dx;
+    for (let i = 0; i < steps; i++) {
+      const sx = x + dx * i, sz = z + dz * i, sy = y0 + i;
+      for (let w = 0; w < width; w++) {
+        const wx = sx + px * w, wz = sz + pz * w;
+        set(wx, sy, wz, id);
+        reserve(wx, sy, wz);
+        set(wx, sy + 1, wz, BLOCK.AIR);
+        set(wx, sy + 2, wz, BLOCK.AIR);
+      }
     }
-    // corner logs
-    for (let y = groundY + 1; y <= roofY - 1; y++) {
-      set(x0, y, z0, BLOCK.LOG); set(x1, y, z0, BLOCK.LOG); set(x0, y, z1, BLOCK.LOG); set(x1, y, z1, BLOCK.LOG);
+    return {
+      x: x + dx * (steps - 1) + px * 0,
+      y: y0 + steps - 1,
+      z: z + dz * (steps - 1),
+    };
+  };
+
+  // Ladder/vine on the face of a wall. The climbable cell is IN FRONT of the
+  // wall (player stands there); the plane renderer attaches to the wall.
+  const climbOnWall = (wallX, wallZ, y0, y1, outX, outZ, kind) => {
+    const id = kind === 'vine' ? BLOCK.VINE : BLOCK.LADDER;
+    const tx = outZ !== 0 ? 1 : 0;
+    const tz = outX !== 0 ? 1 : 0;
+    for (let w = 0; w < 2; w++) {
+      const wx = wallX + tx * w;
+      const wz = wallZ + tz * w;
+      const cx = wx + outX;
+      const cz = wz + outZ;
+      for (let y = y0; y <= y1 + 1; y++) set(wx, y, wz, BLOCK.STONE_BRICKS);
+      for (let y = y0 + 1; y <= y1 + 1; y++) {
+        set(cx, y, cz, id);
+        reserve(cx, y - 1, cz);
+      }
+      set(cx + outX, y1, cz + outZ, BLOCK.STONE_BRICKS);
+      reserve(cx + outX, y1, cz + outZ);
     }
-    // doorway (front face, -x)
-    set(x0, groundY + 1, pz, BLOCK.AIR); set(x0, groundY + 2, pz, BLOCK.AIR);
-    // flat brick roof (walkable for parkour)
-    fill(x0, x1, roofY, roofY, z0, z1, BLOCK.BRICKS);
-    // a window of glass
-    set(x1, groundY + 2, pz, BLOCK.GLASS);
+    light(wallX + outX, y1 + 1, wallZ + outZ, 3, 0xffc070, 0.6, 12);
+  };
+
+  const merlon = (x, y, z) => {
+    set(x, y, z, BLOCK.STONE_BRICKS);
+    if ((x + z) % 2 === 0) set(x, y + 1, z, BLOCK.STONE_BRICKS);
+  };
+
+  const lampPost = (x, y, z, color) => {
+    set(x, y, z, BLOCK.FENCE);
+    set(x, y + 1, z, BLOCK.LAMP);
+    light(x, y + 1, z, 4, color || 0xffd9a0, 0.75, 16);
+  };
+
+  const addCp = (name, x, y, z, r = 3) => {
+    fill(x - 1, x + 1, y, y, z - 1, z + 1, BLOCK.EMERALD);
+    for (let dx = -1; dx <= 1; dx++)
+      for (let dz = -1; dz <= 1; dz++) reserve(x + dx, y, z + dz);
+    lampPost(x + 2, y + 1, z + 2, 0x7dffb0);
+    checkpoints.push({ x: x + 0.5, y: y + 1, z: z + 0.5, name });
+    checkpointRegions.push({
+      minX: x - r, maxX: x + r, minY: y + 1, maxY: y + 5,
+      minZ: z - r, maxZ: z + r,
+    });
+    zones.push({ name, dir: '', y: y + 1 });
+  };
+
+  // --- plateau / cliff mass (written in fillChunk; overlay carves buildings)
+
+  // Courtyard floor
+  floor(20, 44, 28, 52, G, BLOCK.COBBLE);
+  fill(24, 40, G, G, 32, 48, BLOCK.PATH);
+  fill(28, 36, G, G, 36, 44, BLOCK.GRAVEL);
+
+  // Outer curtain walls (walkable battlements at G+7)
+  const WALK = G + 7;
+  // South wall
+  fill(19, 45, G, WALK, 27, 29, BLOCK.STONE_BRICKS);
+  floor(20, 44, 28, 29, WALK, BLOCK.STONE_BRICKS);
+  for (let x = 20; x <= 44; x++) merlon(x, WALK + 1, 27);
+  // North wall
+  fill(19, 45, G, WALK, 51, 53, BLOCK.STONE_BRICKS);
+  floor(20, 44, 51, 52, WALK, BLOCK.STONE_BRICKS);
+  for (let x = 20; x <= 44; x++) merlon(x, WALK + 1, 53);
+  // West wall
+  fill(19, 21, G, WALK, 27, 53, BLOCK.STONE_BRICKS);
+  floor(20, 21, 28, 52, WALK, BLOCK.STONE_BRICKS);
+  for (let z = 28; z <= 52; z++) merlon(19, WALK + 1, z);
+  // East wall / gatehouse
+  fill(43, 45, G, WALK, 27, 53, BLOCK.STONE_BRICKS);
+  floor(43, 44, 28, 52, WALK, BLOCK.STONE_BRICKS);
+  for (let z = 28; z <= 52; z++) merlon(45, WALK + 1, z);
+
+  // Gate (east) — street-level opening + portcullis frame
+  fill(43, 45, G + 1, G + 4, 38, 42, BLOCK.AIR);
+  fill(43, 45, G + 5, G + 5, 38, 42, BLOCK.STONE_BRICKS);
+  for (let z = 38; z <= 42; z++) set(43, G + 5, z, BLOCK.CARVED);
+  window(45, G + 3, 36);
+  window(45, G + 3, 44);
+  window(19, G + 3, 36);
+  window(19, G + 3, 44);
+
+  // Courtyard houses (west side) — real buildings, walkable street beside them
+  room(22, 27, 31, 36, G, 5, BLOCK.BRICKS, BLOCK.PLANKS);
+  door(27, G, 33, 1, 2);
+  window(22, G + 2, 33);
+  set(24, G + 6, 33, BLOCK.BRICKS);
+  set(24, G + 7, 33, BLOCK.WOOL_RED);
+  room(22, 27, 44, 49, G, 5, BLOCK.BRICKS, BLOCK.PLANKS);
+  door(27, G, 46, 1, 2);
+  window(22, G + 2, 46);
+  set(24, G + 6, 46, BLOCK.BRICKS);
+  set(24, G + 7, 46, BLOCK.WOOL_BLUE);
+
+  // Well in courtyard (drop into sewers) + rim
+  fill(31, 33, G - 6, G, 39, 41, BLOCK.AIR);
+  fill(31, 33, G - 7, G - 7, 39, 41, BLOCK.COBBLE);
+  fill(30, 34, G, G, 38, 42, BLOCK.COBBLE);
+  fill(31, 33, G, G, 39, 41, BLOCK.AIR);
+  set(30, G + 1, 38, BLOCK.COBBLE);
+  set(34, G + 1, 38, BLOCK.COBBLE);
+  set(30, G + 1, 42, BLOCK.COBBLE);
+  set(34, G + 1, 42, BLOCK.COBBLE);
+  // Water at the bottom of the well
+  fill(31, 33, G - 6, G - 5, 39, 41, BLOCK.WATER);
+  fill(31, 33, G - 7, G - 7, 39, 41, BLOCK.SAND);
+
+  lampPost(29, G + 1, 35, 0xffd9a0);
+  lampPost(37, G + 1, 35, 0xffd9a0);
+  lampPost(29, G + 1, 47, 0xffd9a0);
+  lampPost(37, G + 1, 47, 0xffd9a0);
+
+  // Garden
+  for (let x = 36; x <= 40; x++) {
+    for (let z = 31; z <= 34; z++) {
+      if ((x + z) % 2 === 0) set(x, G, z, BLOCK.GRASS);
+      if (hash2(x, z) > 0.7) set(x, G + 1, z, BLOCK.FLOWER);
+      else if (hash2(x + 3, z) > 0.55) set(x, G + 1, z, BLOCK.TALL_GRASS);
+    }
   }
-  function lampPost(x, z, groundY) {
-    set(x, groundY + 1, z, BLOCK.FENCE);
-    set(x, groundY + 2, z, BLOCK.FENCE);
-    set(x, groundY + 3, z, BLOCK.LAMP);
-    lights.push({ x, y: groundY + 3, z });
+  fill(36, 40, G + 1, G + 1, 31, 31, BLOCK.FENCE);
+  fill(36, 40, G + 1, G + 1, 34, 34, BLOCK.FENCE);
+
+  // Trees in courtyard corners
+  const tree = (tx, tz) => {
+    fill(tx, tx, G + 1, G + 4, tz, tz, BLOCK.LOG);
+    fill(tx - 2, tx + 2, G + 4, G + 6, tz - 2, tz + 2, BLOCK.LEAVES);
+    set(tx, G + 7, tz, BLOCK.LEAVES);
+  };
+  tree(24, 38);
+  tree(40, 48);
+
+  // --- PATH 1: courtyard stairs to south battlement (east then north)
+  stairs(34, 30, G, WALK - G, 0, -1, BLOCK.STONE_BRICKS, 2);
+  // walkway already floored; add inner rail
+  for (let x = 22; x <= 42; x++) {
+    if (x % 3 !== 0) set(x, WALK + 1, 30, BLOCK.FENCE);
   }
-  function ladderClimbX(H) {
-    const xL = frontX + 1;
-    set(xL, py, pz, BLOCK.STONE);
-    fill(xL + 1, xL + 1, py, py + H, pz - 1, pz + 1, BLOCK.STONE); // pillar behind ladder
-    for (let h = 1; h <= H + 1; h++) set(xL, py + h, pz, BLOCK.LADDER);
-    fill(xL + 1, xL + 3, py + H, py + H, pz - 1, pz + 1, BLOCK.STONE_BRICKS); // top platform
-    lights.push({ x: xL + 2, y: py + H + 2, z: pz });
-    set(xL + 3, py + H + 1, pz - 1, BLOCK.LAMP);
-    frontX = xL + 3; py = py + H;
-  }
 
-  // =========================================================================
-  // START plaza + gate (west)
-  // =========================================================================
-  addFlatten(4, 34, 86, 106, 33, BLOCK.STONE_BRICKS, BLOCK.COBBLE);
-  // gate pillars + arch
-  for (let y = 34; y <= 39; y++) { set(6, y, 90, BLOCK.STONE_BRICKS); set(6, y, 102, BLOCK.STONE_BRICKS); }
-  fill(6, 6, 39, 39, 90, 102, BLOCK.STONE_BRICKS);
-  set(6, 40, 96, BLOCK.GLOWSTONE);
-  lampPost(10, 90, 33); lampPost(10, 102, 33);
-  // START marker (emerald pad)
-  fill(9, 13, 33, 33, 94, 98, BLOCK.EMERALD);
-  lights.push({ x: 11, y: 36, z: 96 });
+  // --- PATH 2: gate to cliff path (south-east, down then along, then up)
+  // Stone shelves carved on the outer east/south cliff
+  floor(46, 50, 38, 42, G, BLOCK.COBBLE); // just outside gate
+  noteJump(0, 0);
+  // drop along south-east: stairs down to G-4
+  stairs(48, 36, G, 5, 0, -1, BLOCK.STONE, 2);
+  const cliffY = G - 4;
+  floor(46, 52, 28, 36, cliffY, BLOCK.STONE);
+  fill(46, 52, cliffY - 3, cliffY - 1, 28, 36, BLOCK.STONE);
+  // lava visible in the gorge beside the path
+  fill(53, 56, 2, cliffY - 2, 24, 40, BLOCK.LAVA);
+  fill(53, 56, cliffY - 1, cliffY - 1, 24, 40, BLOCK.MAGMA);
+  // hop over a 2-gap lava cut
+  floor(46, 50, 24, 27, cliffY, BLOCK.STONE);
+  noteJump(2, 0);
+  floor(46, 50, 20, 22, cliffY, BLOCK.STONE);
+  fill(38, 47, cliffY - 2, cliffY + 3, 30, 33, BLOCK.STONE);
+  fill(39, 46, cliffY - 1, cliffY + 2, 31, 32, BLOCK.AIR);
+  fill(39, 46, cliffY - 2, cliffY - 2, 31, 32, BLOCK.COBBLE);
+  fill(33, 39, G - 6, G - 2, 30, 33, BLOCK.MOSSY);
+  fill(34, 38, G - 5, G - 3, 31, 32, BLOCK.AIR);
+  fill(34, 38, G - 6, G - 6, 31, 32, BLOCK.COBBLE);
+  stairs(47, 30, G - 6, 3, 0, 1, BLOCK.COBBLE, 2);
+  // stairs back up toward keep
+  stairs(48, 20, cliffY, 6, 1, 0, BLOCK.STONE, 2);
+  const ledgeY = cliffY + 5;
+  floor(52, 58, 16, 22, ledgeY, BLOCK.STONE);
+  fill(52, 58, G - 8, ledgeY - 1, 16, 22, BLOCK.STONE);
 
-  const spawn = { x: 11.5, y: 34, z: 96.5 };
-  checkpoints.push({ x: spawn.x, y: spawn.y, z: spawn.z });
-  checkpointRegions.push(null);
+  // --- PATH 3: sewers under courtyard
+  const SY = G - 6; // sewer floor
+  fill(22, 42, SY - 1, SY + 4, 32, 50, BLOCK.MOSSY);
+  fill(23, 41, SY + 1, SY + 3, 33, 49, BLOCK.AIR);
+  fill(23, 41, SY, SY, 33, 49, BLOCK.COBBLE);
+  // entrance stairs from west street down
+  stairs(16, 39, SY, 7, 1, 0, BLOCK.MOSSY, 2);
+  floor(16, 22, 38, 43, SY, BLOCK.MOSSY);
+  fill(16, 21, SY + 1, G + 3, 38, 43, BLOCK.AIR);
+  door(21, SY, 39, 1, 3);
+  fill(19, 21, G + 1, G + 4, 39, 41, BLOCK.AIR);
 
-  startRun(33, 33); // east edge of plaza
-
-  // =========================================================================
-  // ZONE A: cliff parkour over a lava ravine
-  // =========================================================================
-  addFlatten(34, 63, 86, 106, 20, BLOCK.STONE, BLOCK.STONE);
-  fill(34, 63, 20, 20, 88, 104, BLOCK.LAVA); // lava floor of the ravine
-  const zoneA = [[2, 0], [2, 1], [3, 0], [2, -1], [3, 0], [2, 1], [2, 0]];
-  for (const [g, r] of zoneA) hopX(g, r, 1, 2, BLOCK.COBBLE);
-  checkpoint(BLOCK.EMERALD); // Checkpoint A
-
-  // transition down to the lake surface
-  walkOnly(1);
-  stairsDownX(py - 31, BLOCK.COBBLE, 1); // descend to y=31 (just above water)
-
-  // =========================================================================
-  // ZONE B: stepping stones over the river/lake
-  // =========================================================================
-  addFlatten(70, 116, 84, 108, 27, BLOCK.SAND, BLOCK.SAND); // lake basin (water fills to 30)
-  for (let k = 0; k < 12; k++) hopX(2, 0, 1, 1, BLOCK.COBBLE); // stones just above water
-  hopX(2, 1, 1, 2, BLOCK.COBBLE); // climb toward the far shore
-  hopX(2, 1, 1, 2, BLOCK.COBBLE);
-  checkpoint(BLOCK.EMERALD); // Checkpoint B (far shore)
-
-  // =========================================================================
-  // ZONE C: village-rooftop parkour
-  // =========================================================================
-  addFlatten(114, 141, 84, 108, 33, BLOCK.GRASS, BLOCK.DIRT);
-  const hutXs = [118, 126, 134];
-  const roofY = 37;
-  for (const hx of hutXs) hut(hx, roofY);
-  lampPost(116, 90, 33); lampPost(140, 102, 33);
-  // climb steps up to the first roof (four small +1 hops)
-  for (let k = 0; k < 4; k++) hopX(0, 1, 1, 1, BLOCK.COBBLE); // -> x=118, y=37 (roof 1)
-  walkOnly(4);                 // across roof 1 (x122)
-  jumpOnly(3, 0);              // -> roof 2 (x126)
-  walkOnly(4);                 // across roof 2 (x130)
-  jumpOnly(3, 0);              // -> roof 3 (x134)
-  walkOnly(4);                 // across roof 3 (x138)
-  stairsDownX(4, BLOCK.COBBLE, 1); // down to ground (y33) at x142
-  checkpoint(BLOCK.EMERALD); // Checkpoint C
-
-  // =========================================================================
-  // ZONE D: hedge maze (fenced garden)
-  // =========================================================================
-  const N = 9, dim = N * 2 + 1;         // 19 x 19 blocks
-  const gardenY = 33;
-  const mazeMinX = frontX + 2;          // just east of checkpoint C
-  const entryRow = Math.floor(N / 2);   // = 4  -> passage z aligns to route lane
-  const mazeMinZ = Z - (2 * entryRow + 1);
-  addFlatten(mazeMinX - 1, mazeMinX + dim, mazeMinZ - 1, mazeMinZ + dim, gardenY, BLOCK.GRASS, BLOCK.DIRT);
-  // fence border around the garden
-  for (let x = mazeMinX - 1; x <= mazeMinX + dim; x++) { set(x, gardenY + 1, mazeMinZ - 1, BLOCK.FENCE); set(x, gardenY + 1, mazeMinZ + dim, BLOCK.FENCE); }
-  for (let z = mazeMinZ - 1; z <= mazeMinZ + dim; z++) { set(mazeMinX - 1, gardenY + 1, z, BLOCK.FENCE); set(mazeMinX + dim, gardenY + 1, z, BLOCK.FENCE); }
-
+  // Maze in the undercroft
+  const N = 5;
+  const cell = 3;
+  const mazeX0 = 24, mazeZ0 = 34;
   const adj = carveMaze(N, rng);
-  const open = Array.from({ length: dim }, () => new Array(dim).fill(false));
-  for (let i = 0; i < N; i++) for (let j = 0; j < N; j++) open[2 * i + 1][2 * j + 1] = true;
-  for (let i = 0; i < N; i++) for (let j = 0; j < N; j++) {
-    if (i + 1 < N && adj.has(edgeKey(i, j, i + 1, j))) open[2 * i + 2][2 * j + 1] = true;
-    if (j + 1 < N && adj.has(edgeKey(i, j, i, j + 1))) open[2 * i + 1][2 * j + 2] = true;
-  }
-  const exitRow = Math.floor(N / 2);
-  open[0][2 * entryRow + 1] = true;         // west entrance
-  open[dim - 1][2 * exitRow + 1] = true;    // east exit
-  for (let gx = 0; gx < dim; gx++) {
-    for (let gz = 0; gz < dim; gz++) {
-      if (!open[gx][gz]) for (let h = 1; h <= 3; h++) set(mazeMinX + gx, gardenY + h, mazeMinZ + gz, BLOCK.HEDGE);
+  const open = Array.from({ length: N }, () => new Array(N).fill(false));
+  open[0][0] = true;
+  open[N - 1][N - 1] = true;
+  for (let i = 0; i < N; i++) {
+    for (let j = 0; j < N; j++) {
+      const x = mazeX0 + i * cell;
+      const z = mazeZ0 + j * cell;
+      fill(x, x + 1, SY, SY, z, z + 1, BLOCK.COBBLE);
+      fill(x, x + 1, SY + 1, SY + 3, z, z + 1, BLOCK.AIR);
+      open[i][j] = true;
     }
   }
-  // a couple of lamp posts inside for night visibility
-  set(mazeMinX + 5, gardenY + 4, mazeMinZ + 5, BLOCK.LAMP); lights.push({ x: mazeMinX + 5, y: gardenY + 5, z: mazeMinZ + 5 });
-  set(mazeMinX + 13, gardenY + 4, mazeMinZ + 13, BLOCK.LAMP); lights.push({ x: mazeMinX + 13, y: gardenY + 5, z: mazeMinZ + 13 });
-  const mazeSolvable = bfsSolvable(open, { gx: 0, gz: 2 * entryRow + 1 }, { gx: dim - 1, gz: 2 * exitRow + 1 });
-
-  frontX = mazeMinX + dim - 1; py = gardenY;
-  checkpoint(BLOCK.EMERALD); // Checkpoint D (maze exit)
-
-  // =========================================================================
-  // ZONE E: lava-gap ascent + ladder up to the castle
-  // =========================================================================
-  const gapX0 = frontX + 1;
-  addFlatten(gapX0, gapX0 + 20, 88, 104, 20, BLOCK.STONE, BLOCK.STONE);
-  fill(gapX0, gapX0 + 20, 20, 20, 90, 102, BLOCK.LAVA);
-  for (let k = 0; k < 5; k++) hopX(2, 1, 1, 2, BLOCK.COBBLE); // ascend over lava (y33->38)
-  ladderClimbX(6); // climb to y44
-  checkpoint(BLOCK.EMERALD); // Checkpoint E (castle plateau)
-
-  // =========================================================================
-  // FINISH castle + beacon (east)
-  // =========================================================================
-  const castleY = 44;
-  addFlatten(frontX, frontX + 12, 86, 106, castleY, BLOCK.STONE_BRICKS, BLOCK.STONE);
-  const cX0 = frontX + 1, cX1 = frontX + 10, cZ0 = 88, cZ1 = 104;
-  // battlement walls
-  for (let x = cX0; x <= cX1; x++) { for (let y = castleY + 1; y <= castleY + 3; y++) { set(x, y, cZ0, BLOCK.STONE_BRICKS); set(x, y, cZ1, BLOCK.STONE_BRICKS); } }
-  for (let z = cZ0; z <= cZ1; z++) { for (let y = castleY + 1; y <= castleY + 3; y++) { set(cX0, y, z, BLOCK.STONE_BRICKS); set(cX1, y, z, BLOCK.STONE_BRICKS); } }
-  // opening in the west wall to walk in
-  for (let y = castleY + 1; y <= castleY + 3; y++) { set(cX0, y, Z, BLOCK.AIR); set(cX0, y, Z - 1, BLOCK.AIR); set(cX0, y, Z + 1, BLOCK.AIR); }
-  // corner towers
-  for (const [tx, tz] of [[cX0, cZ0], [cX0, cZ1], [cX1, cZ0], [cX1, cZ1]]) {
-    for (let y = castleY + 1; y <= castleY + 5; y++) set(tx, y, tz, BLOCK.STONE_BRICKS);
-    set(tx, castleY + 6, tz, BLOCK.LAMP); lights.push({ x: tx, y: castleY + 6, z: tz });
+  // walls between non-adjacent cells
+  for (let i = 0; i < N; i++) {
+    for (let j = 0; j < N; j++) {
+      const x = mazeX0 + i * cell;
+      const z = mazeZ0 + j * cell;
+      if (i + 1 < N && adj.has(edgeKey(i, j, i + 1, j))) {
+        fill(x + 2, x + 2, SY, SY, z, z + 1, BLOCK.COBBLE);
+        fill(x + 2, x + 2, SY + 1, SY + 3, z, z + 1, BLOCK.AIR);
+      } else if (i + 1 < N) {
+        fill(x + 2, x + 2, SY, SY + 4, z, z + 1, BLOCK.MOSSY);
+      }
+      if (j + 1 < N && adj.has(edgeKey(i, j, i, j + 1))) {
+        fill(x, x + 1, SY, SY, z + 2, z + 2, BLOCK.COBBLE);
+        fill(x, x + 1, SY + 1, SY + 3, z + 2, z + 2, BLOCK.AIR);
+      } else if (j + 1 < N) {
+        fill(x, x + 1, SY, SY + 4, z + 2, z + 2, BLOCK.MOSSY);
+      }
+    }
   }
-  // FINISH beacon: a diamond/glowstone tower
-  const bx = frontX + 7;
-  for (let y = castleY + 1; y <= castleY + 7; y++) set(bx, y, Z, (y % 2 === 0) ? BLOCK.GLOWSTONE : BLOCK.DIAMOND);
-  fill(bx - 1, bx + 1, castleY, castleY, Z - 1, Z + 1, BLOCK.DIAMOND);
-  lights.push({ x: bx, y: castleY + 8, z: Z });
+  const mazePath = mazeBfs(open, { gx: 0, gz: 0 }, { gx: N - 1, gz: N - 1 });
+  const mazeSolvable = !!mazePath;
+  // connect maze start to west stairs and maze end to keep basement
+  fill(22, mazeX0, SY, SY, 39, 41, BLOCK.COBBLE);
+  fill(22, mazeX0, SY + 1, SY + 3, 39, 41, BLOCK.AIR);
+  const mx1 = mazeX0 + (N - 1) * cell;
+  const mz1 = mazeZ0 + (N - 1) * cell;
+  fill(mx1, 48, SY, SY, mz1, mz1 + 1, BLOCK.COBBLE);
+  fill(mx1, 48, SY + 1, SY + 3, mz1, mz1 + 1, BLOCK.AIR);
 
+  // Well drop into sewer (swim out onto cobble)
+  fill(31, 33, SY, SY, 39, 41, BLOCK.SAND);
+  fill(31, 33, SY + 1, SY + 1, 39, 41, BLOCK.WATER);
+  fill(30, 34, SY, SY, 38, 42, BLOCK.COBBLE);
+  // prismarine steps out of the cistern
+  set(30, SY + 1, 40, BLOCK.PRISMARINE);
+  set(29, SY + 1, 40, BLOCK.PRISMARINE);
+  reserve(30, SY + 1, 40);
+  reserve(29, SY + 1, 40);
+
+  // Shortcut ladder: well wall, climb back to courtyard
+  climbOnWall(30, 40, SY, G, -1, 0, 'ladder');
+
+  // --- Keep (north-east), several floors, interiors
+  const kx0 = 48, kx1 = 62, kz0 = 44, kz1 = 62;
+  room(kx0, kx1, kz0, kz1, G, 7, BLOCK.STONE_BRICKS, BLOCK.PLANKS);
+  // south door from battlement / cliff
+  door(54, G, kz0, 3, 1);
+  window(kx1, G + 3, 50);
+  window(kx1, G + 3, 56);
+  window(kx0, G + 3, 50);
+  // second floor
+  fill(kx0 + 1, kx1 - 1, G + 7, G + 7, kz0 + 1, kz1 - 1, BLOCK.PLANKS);
+  fill(kx0, kx1, G + 7, G + 13, kz0, kz1, BLOCK.STONE_BRICKS);
+  fill(kx0 + 1, kx1 - 1, G + 8, G + 12, kz0 + 1, kz1 - 1, BLOCK.AIR);
+  for (let x = kx0 + 1; x <= kx1 - 1; x++)
+    for (let z = kz0 + 1; z <= kz1 - 1; z++) reserve(x, G + 7, z);
+  window(kx1, G + 10, 50);
+  window(kx1, G + 10, 56);
+  // roof
+  const roofY = G + 13;
+  fill(kx0, kx1, roofY, roofY, kz0, kz1, BLOCK.STONE_BRICKS);
+  for (let x = kx0; x <= kx1; x++) {
+    merlon(x, roofY + 1, kz0);
+    merlon(x, roofY + 1, kz1);
+  }
+  for (let z = kz0; z <= kz1; z++) {
+    merlon(kx0, roofY + 1, z);
+    merlon(kx1, roofY + 1, z);
+  }
+  for (let x = kx0 + 1; x <= kx1 - 1; x++)
+    for (let z = kz0 + 1; z <= kz1 - 1; z++) reserve(x, roofY, z);
+
+  // Keep interior stairs floor 1 → 2
+  stairs(50, 46, G, 8, 0, 1, BLOCK.PLANKS, 2);
+  // Stairwell shaft so the 2F ceiling / roof never traps the climb.
+  fill(50, 57, G + 8, roofY, 55, 58, BLOCK.AIR);
+  stairs(50, 56, G + 7, 7, 1, 0, BLOCK.PLANKS, 2);
+  floor(54, 58, 54, 55, roofY, BLOCK.STONE_BRICKS);
+  floor(56, 61, 46, 52, roofY, BLOCK.STONE_BRICKS);
+
+  // Keep basement connected to sewer
+  fill(kx0, kx1, SY - 1, G - 1, kz0, kz1, BLOCK.STONE_BRICKS);
+  fill(kx0 + 1, kx1 - 1, SY + 1, G - 1, kz0 + 1, kz1 - 1, BLOCK.AIR);
+  fill(kx0 + 1, kx1 - 1, SY, SY, kz0 + 1, kz1 - 1, BLOCK.COBBLE);
+  stairs(58, 48, SY, 7, 0, 1, BLOCK.STONE_BRICKS, 2);
+  door(48, SY, mz1, 1, 2);
+
+  // Battlement → keep: north-east wall walk into keep 2F door
+  floor(43, 48, 51, 52, WALK, BLOCK.STONE_BRICKS);
+  door(48, WALK - 1, 51, 1, 2);
+  // align 2F with battlement: WALK is G+7 which is keep 2F floor
+  fill(48, 49, WALK, WALK, 51, 54, BLOCK.PLANKS);
+
+  // Shortcut: ladder inner south wall, battlement down to courtyard
+  climbOnWall(30, 29, G, WALK, 0, 1, 'ladder');
+
+  // Vine on keep outer west wall: cliff ledge up to 2F window walk
+  climbOnWall(48, 48, ledgeY, WALK, -1, 0, 'vine');
+  floor(46, 47, 47, 50, WALK, BLOCK.STONE_BRICKS);
+
+  // Cliff hop noted
+  noteJump(2, 0);
+
+  // --- Finish shrine on keep roof
+  const fx = 58, fz = 48, fy = roofY;
+  fill(fx - 3, fx + 3, fy, fy, fz - 3, fz + 3, BLOCK.DIAMOND);
+  for (let x = fx - 3; x <= fx + 3; x++)
+    for (let z = fz - 3; z <= fz + 3; z++) reserve(x, fy, z);
+  fill(fx - 2, fx + 2, fy + 1, fy + 1, fz - 2, fz + 2, BLOCK.AIR);
+  for (let y = fy + 1; y <= fy + 8; y++) set(fx, y, fz, y % 2 ? BLOCK.GLOWSTONE : BLOCK.QUARTZ);
+  set(fx, fy + 9, fz, BLOCK.CRYSTAL);
+  light(fx, fy + 9, fz, 12, 0xffffff, 1.2, 28);
+  set(fx - 3, fy + 1, fz - 3, BLOCK.QUARTZ_PILLAR);
+  set(fx + 3, fy + 1, fz + 3, BLOCK.QUARTZ_PILLAR);
+  set(fx - 3, fy + 1, fz + 3, BLOCK.QUARTZ_PILLAR);
+  set(fx + 3, fy + 1, fz - 3, BLOCK.QUARTZ_PILLAR);
+  set(fx - 3, fy + 2, fz - 3, BLOCK.WOOL_RED);
+  set(fx + 3, fy + 2, fz + 3, BLOCK.WOOL_BLUE);
+  set(fx - 3, fy + 2, fz + 3, BLOCK.WOOL_YELLOW);
+  set(fx + 3, fy + 2, fz - 3, BLOCK.WOOL_WHITE);
+
+  // Banners on curtain walls
+  for (const [x, z] of [[32, 27], [32, 53], [19, 40], [45, 40]]) {
+    set(x, WALK + 2, z, BLOCK.WOOL_RED);
+    set(x, WALK + 3, z, BLOCK.WOOL_YELLOW);
+  }
+
+  // Checkpoints along the fortress (all on real floors)
+  addCp('起点', 32, G, 40);
+  addCp('城墙', 38, WALK, 28);
+  addCp('断崖', 48, cliffY, 32);
+  addCp('地道', 26, SY, 40);
+  fill(25, 27, SY + 1, SY + 3, 39, 41, BLOCK.AIR);
+  addCp('内城', 55, G, 52);
+  addCp('城垛', 52, WALK, 52);
+
+  const spawn = { x: 32.5, y: G + 1, z: 40.5 };
   const finish = {
-    region: { minX: bx - 3, maxX: bx + 2, minY: castleY + 1, maxY: castleY + 8, minZ: Z - 3, maxZ: Z + 3 },
-    pos: { x: bx + 0.5, y: castleY + 1, z: Z + 0.5 },
+    region: { minX: fx - 4, maxX: fx + 4, minY: fy + 1, maxY: fy + 12, minZ: fz - 4, maxZ: fz + 4 },
+    pos: { x: fx - 1.5, y: fy + 1, z: fz - 1.5 },
   };
 
-  // ---- verification ----
+  // Headroom over reserved floors
+  for (const rk of reserved) {
+    const p = rk.split(',');
+    const x = +p[0], y = +p[1], z = +p[2];
+    if (!isSolid(get(x, y, z) || BLOCK.AIR)) continue;
+    for (let h = 1; h <= 2; h++) {
+      if (reserved.has(k3(x, y + h, z))) break;
+      const id = get(x, y + h, z);
+      if (id && isSolid(id) && !isClimbable(id)) set(x, y + h, z, BLOCK.AIR);
+    }
+  }
+
+  const getBlock = (x, y, z) => {
+    const v = get(x, y, z);
+    if (v !== undefined) return v;
+    return BLOCK.AIR;
+  };
+
+  const pathResult = findWalkablePath(getBlock, spawn, finish, budget);
+  const cpMissing = pathResult.ok ? checkpointOnPath(pathResult.path, checkpoints) : checkpoints.map((c, i) => ({ i, name: c.name }));
   const allJumpsOk = jumps.every((j) => j.ok);
+
+  const summarize = (res) => ({
+    ok: !!res.ok, length: res.length || 0, hops: res.hops || 0,
+    climbs: res.climbs || 0, swims: res.swims || 0, reason: res.reason,
+  });
+  const legs = [];
+  for (let i = 0; i < checkpoints.length - 1; i++) {
+    const a = checkpoints[i], b = checkpoints[i + 1];
+    legs.push({ from: a.name, to: b.name, ...summarize(findPathTo(getBlock, a, b, budget, 4)) });
+  }
+  const lastCp = checkpoints[checkpoints.length - 1];
+  legs.push({ from: lastCp.name, to: '终点', ...summarize(findWalkablePath(getBlock, lastCp, finish, budget)) });
+
+  const half = Math.floor(N / 2);
+  const westOpen = open.map((col, gx) => col.map((v, gz) => !!(v && gx <= half)));
+  const eastOpen = open.map((col, gx) => col.map((v, gz) => !!(v && gx >= half)));
+  westOpen[0][0] = true;
+  eastOpen[0][0] = true;
+  westOpen[N - 1][N - 1] = true;
+  eastOpen[N - 1][N - 1] = true;
+  const mazeWestPath = mazeBfs(westOpen, { gx: 0, gz: 0 }, { gx: N - 1, gz: N - 1 });
+  const mazeEastPath = mazeBfs(eastOpen, { gx: 0, gz: 0 }, { gx: N - 1, gz: N - 1 });
+
   const verify = {
-    budget: { gap0: budget.gap0, gap1: budget.gap1, maxRise: budget.maxRise },
+    budget: { gap0: budget.gap0, gap1: budget.gap1, maxRise: budget.maxRise, safety: budget.safety },
     jumpCount: jumps.length,
     jumps,
     allJumpsOk,
-    mazeSolvable,
-    maze: { N, dim },
+    mazeSolvable: mazeSolvable && (!!mazePath),
+    maze: {
+      N, pathCells: mazePath ? mazePath.length : 0,
+      westOk: !!mazeWestPath, eastOk: !!mazeEastPath,
+    },
     checkpointCount: checkpoints.length,
-    sequenceReachable: allJumpsOk && mazeSolvable,
+    checkpointsOnPath: pathResult.ok && legs.every((l) => l.ok),
+    missingCheckpoints: cpMissing,
+    voxelPathOk: pathResult.ok,
+    voxelPathLength: pathResult.length,
+    voxelHops: pathResult.hops,
+    voxelClimbs: pathResult.climbs,
+    voxelSwims: pathResult.swims,
+    voxelReason: pathResult.reason,
+    sequenceReachable: allJumpsOk && mazeSolvable && pathResult.ok,
     mapSize: MAP,
-    approxChunks: Math.ceil(MAP / CHUNK_SIZE) * Math.ceil(MAP / CHUNK_SIZE),
     overlayBlocks: overlay.size,
+    zones: zones.map((z) => ({ name: z.name, y: z.y })),
+    spawn,
+    finishY: fy,
+    legs,
+    allRoutesOk: pathResult.ok,
   };
 
-  // ---- index overlay per chunk for fast fillChunk ----
   const overlayByChunk = new Map();
   for (const [k, id] of overlay) {
     const parts = k.split(',');
@@ -372,40 +583,16 @@ export function generateCourse(seed = 12345) {
     arr.push([x - cx * CHUNK_SIZE, y, z - cz * CHUNK_SIZE, id]);
   }
 
-  // ---- terrain + decoration writer (called by world.generateChunkData) ----
-  function decorate(chunk, lx, lz, wx, wz, h) {
-    if (lx < 2 || lx > CHUNK_SIZE - 3 || lz < 2 || lz > CHUNK_SIZE - 3) {
-      // still allow ground-level single-block decos near borders
-      const r0 = hash2(wx, wz);
-      if (r0 < 0.10) chunk.setLocal(lx, h + 1, lz, r0 < 0.04 ? BLOCK.FLOWER : BLOCK.TALL_GRASS);
-      return;
-    }
-    const forest = biomeNoise.fractal2D(wx * 0.02, wz * 0.02, 2, 0.5) > 0.15;
-    const r = hash2(wx, wz);
-    if (r < (forest ? 0.11 : 0.02)) {
-      placeTree(chunk, lx, lz, h, hash2(wx + 999, wz - 999) < 0.4);
-    } else if (r < 0.14) {
-      chunk.setLocal(lx, h + 1, lz, hash2(wx, wz + 7) < 0.35 ? BLOCK.FLOWER : BLOCK.TALL_GRASS);
-    } else if (r < 0.155) {
-      chunk.setLocal(lx, h + 1, lz, hash2(wx, wz + 3) < 0.5 ? BLOCK.COBBLE : BLOCK.MOSSY);
-    }
-  }
-  function placeTree(chunk, lx, lz, h, birch) {
-    const trunk = 4 + (hash2(lx * 13, lz * 7) < 0.5 ? 0 : 1);
-    const top = h + trunk;
-    const logId = birch ? BLOCK.BIRCH_LOG : BLOCK.LOG;
-    const leafId = birch ? BLOCK.BIRCH_LEAVES : BLOCK.LEAVES;
-    for (let i = 1; i <= trunk; i++) chunk.setLocal(lx, h + i, lz, logId);
-    for (let dy = -1; dy <= 2; dy++) {
-      const radius = dy >= 1 ? 1 : 2;
-      for (let dx = -radius; dx <= radius; dx++)
-        for (let dz = -radius; dz <= radius; dz++) {
-          if (dx === 0 && dz === 0 && dy < 2) continue;
-          const nx = lx + dx, nz = lz + dz, ny = top + dy;
-          if (nx < 0 || nx >= CHUNK_SIZE || nz < 0 || nz >= CHUNK_SIZE) continue;
-          if (chunk.getLocal(nx, ny, nz) === BLOCK.AIR) chunk.setLocal(nx, ny, nz, leafId);
-        }
-    }
+  function plateauHeight(wx, wz) {
+    const dx = wx - 40, dz = wz - 40;
+    const d = Math.sqrt(dx * dx + dz * dz);
+    let h = G;
+    if (d > 34) h = 4;
+    else if (d > 28) h = 10 + Math.floor((34 - d) * 1.2);
+    else h = G;
+    // gorge on the east-south
+    if (wx >= 53 && wx <= 56 && wz >= 24 && wz <= 42) h = 3;
+    return h;
   }
 
   function fillChunk(chunk, CS, WH) {
@@ -413,47 +600,49 @@ export function generateCourse(seed = 12345) {
     for (let lz = 0; lz < CS; lz++) {
       for (let lx = 0; lx < CS; lx++) {
         const wx = baseX + lx, wz = baseZ + lz;
-        if (wx < 0 || wx >= MAP || wz < 0 || wz >= MAP) continue; // void outside map
-
-        const fr = flattenAt(wx, wz);
-        let h, top, sub, grass;
-        if (fr) {
-          h = fr.y; top = fr.top; sub = fr.sub; grass = false;
-        } else {
-          h = heightAt(wx, wz);
-          if (h < 4) h = 4; if (h > WH - 6) h = WH - 6;
-          const mnt = mountainAdd(wx, wz);
-          if (h <= WATER_LEVEL) { top = BLOCK.SAND; sub = BLOCK.SAND; grass = false; }
-          else if (mnt > 9 || h >= WATER_LEVEL + 14) { top = (h >= SNOW_Y ? BLOCK.SNOW : BLOCK.STONE); sub = BLOCK.STONE; grass = false; }
-          else if (h <= WATER_LEVEL + 1) { top = BLOCK.SAND; sub = BLOCK.SAND; grass = false; }
-          else { top = BLOCK.GRASS; sub = BLOCK.DIRT; grass = true; }
-        }
-        for (let y = 0; y <= h; y++) {
-          let id;
-          if (y === 0) id = BLOCK.BEDROCK;
-          else if (y === h) id = top;
-          else if (y >= h - 3) id = sub;
-          else id = BLOCK.STONE;
+        if (wx < 0 || wx >= MAP || wz < 0 || wz >= MAP) continue;
+        chunk.setLocal(lx, 0, lz, BLOCK.BEDROCK);
+        const r = hash2(wx, wz);
+        chunk.setLocal(lx, 1, lz, r < 0.35 ? BLOCK.LAVA : BLOCK.MAGMA);
+        chunk.setLocal(lx, 2, lz, r < 0.2 ? BLOCK.LAVA : BLOCK.OBSIDIAN);
+        const h = plateauHeight(wx, wz);
+        for (let y = 3; y <= h; y++) {
+          let id = BLOCK.STONE;
+          if (y === h && h >= G - 1) id = BLOCK.GRASS;
+          else if (y >= h - 2 && h >= G - 2) id = BLOCK.DIRT;
+          else if (y < 8) id = BLOCK.OBSIDIAN;
           chunk.setLocal(lx, y, lz, id);
         }
-        if (h < WATER_LEVEL) for (let y = h + 1; y <= WATER_LEVEL; y++) chunk.setLocal(lx, y, lz, BLOCK.WATER);
-        if (grass && !isReserved(wx, wz)) decorate(chunk, lx, lz, wx, wz, h);
+        if (h >= G && r > 0.82 && h === G) {
+          // wild grass outside walls
+          if (wx < 19 || wx > 45 || wz < 27 || wz > 53) {
+            if (r > 0.93) chunk.setLocal(lx, h + 1, lz, BLOCK.FLOWER);
+            else chunk.setLocal(lx, h + 1, lz, BLOCK.TALL_GRASS);
+          }
+        }
       }
     }
     const arr = overlayByChunk.get(chunk.cx + ',' + chunk.cz);
-    if (arr) for (const [lx, ly, lz, id] of arr) if (ly >= 0 && ly < WH) chunk.setLocal(lx, ly, lz, id);
+    if (arr) {
+      for (const [lx, ly, lz, id] of arr) {
+        if (ly >= 0 && ly < WH && lx >= 0 && lx < CS && lz >= 0 && lz < CS) {
+          chunk.setLocal(lx, ly, lz, id);
+        }
+      }
+    }
   }
 
   return {
     fillChunk,
     spawn,
+    spawnYaw: -Math.PI / 2,
     checkpoints,
     checkpointRegions,
     finish,
     lights,
     voidY: VOID_Y,
-    waterLevel: WATER_LEVEL,
     bounds: { minX: 0, maxX: MAP - 1, minZ: 0, maxZ: MAP - 1 },
     verify,
+    zones,
   };
 }

@@ -106,6 +106,11 @@ export class Player {
 
     // Ladder detection: the player overlaps a climbable block.
     this.onLadder = !this.flying && this._touchingLadder(world);
+    const climbWall = this.onLadder ? this._climbWall(world) : null;
+    if (climbWall) {
+      if (climbWall.dx && this.velocity.x * climbWall.dx > 0) this.velocity.x = 0;
+      if (climbWall.dz && this.velocity.z * climbWall.dz > 0) this.velocity.z = 0;
+    }
 
     if (this.flying) {
       let vy = 0;
@@ -151,6 +156,7 @@ export class Player {
     this._moveAxis(world, 'x', this.velocity.x * dt);
     this._moveAxis(world, 'z', this.velocity.z * dt);
     this._moveAxis(world, 'y', this.velocity.y * dt);
+    if (climbWall) this._holdOffWall(climbWall);
 
     // Fall-damage bookkeeping: track the highest point while airborne and
     // apply damage on landing if the drop exceeded the safe distance.
@@ -185,6 +191,36 @@ export class Player {
       isIce(world.getBlock(Math.floor(p.x - PLAYER_HALF), y, Math.floor(p.z + PLAYER_HALF))) ||
       isIce(world.getBlock(Math.floor(p.x + PLAYER_HALF), y, Math.floor(p.z + PLAYER_HALF)))
     );
+  }
+
+  _climbWall(world) {
+    const x = Math.floor(this.position.x);
+    const y = Math.floor(this.position.y + 0.9);
+    const z = Math.floor(this.position.z);
+    const dirs = [[-1, 0], [1, 0], [0, -1], [0, 1]];
+    for (const [dx, dz] of dirs) {
+      if (isSolid(world.getBlock(x + dx, y, z + dz))) return { dx, dz, x: x + dx, z: z + dz };
+    }
+    return null;
+  }
+
+  // Keep the body in front of the wall the ladder/vine is attached to so the
+  // camera never sits inside the wall or the climb plane.
+  _holdOffWall(wall) {
+    const gap = PLAYER_HALF + 0.14;
+    if (wall.dx === -1) {
+      const face = wall.x + 1;
+      if (this.position.x < face + gap) this.position.x = face + gap;
+    } else if (wall.dx === 1) {
+      const face = wall.x;
+      if (this.position.x > face - gap) this.position.x = face - gap;
+    } else if (wall.dz === -1) {
+      const face = wall.z + 1;
+      if (this.position.z < face + gap) this.position.z = face + gap;
+    } else if (wall.dz === 1) {
+      const face = wall.z;
+      if (this.position.z > face - gap) this.position.z = face - gap;
+    }
   }
 
   _touchingLava(world) {

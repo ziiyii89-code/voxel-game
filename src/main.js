@@ -25,7 +25,7 @@ document.body.appendChild(renderer.domElement);
 const scene = new THREE.Scene();
 const camera = new THREE.PerspectiveCamera(75, window.innerWidth / window.innerHeight, 0.1, 1000);
 camera.rotation.order = 'YXZ';
-scene.fog = new THREE.Fog(0x87ceeb, 40, 16 * 8);
+scene.fog = new THREE.Fog(0x87ceeb, 70, 220);
 
 const ambient = new THREE.AmbientLight(0xffffff, 0.4);
 scene.add(ambient);
@@ -100,6 +100,7 @@ function startCourse() {
   console.log('[course] verification:', course.verify);
   if (!course.verify.mazeSolvable) ui.showError('迷宫不可解 / maze not solvable');
   if (!course.verify.allJumpsOk) ui.showError('存在不可能的跳跃 / impossible jump in course');
+  if (!course.verify.voxelPathOk) ui.showError('体素路径不通 / voxel path spawn→finish failed');
 
   world = new World(scene, 1);
   world.setCourse(course);
@@ -109,6 +110,7 @@ function startCourse() {
   ui.setHotbar(new Array(9).fill(null), 0);
 
   player = new Player(course.spawn.x, course.spawn.y, course.spawn.z);
+  player.yaw = course.spawnYaw != null ? course.spawnYaw : -Math.PI / 2;
   player.fallDamageEnabled = false;
   player.health = COURSE_HP;
   player.flying = false;
@@ -118,7 +120,7 @@ function startCourse() {
   addCourseLights();
   ui.setCourseHud(true);
   ui.updateCourseTimer(0);
-  ui.setCheckpointText(0, course.checkpoints.length - 1);
+  ui.setCheckpointText(0, course.checkpoints.length - 1, course.checkpoints[0] && course.checkpoints[0].name);
   ui.updateCourseVitals(player.health, COURSE_HP, 0, LAVA_MAX_STRIKES);
   syncControls();
   primeChunks();
@@ -128,10 +130,10 @@ function addCourseLights() {
   removeCourseLights();
   // Cap the number of real point lights for performance (Lambert loops all
   // lights per fragment); the glowstone/lamp block textures carry the rest.
-  const MAX_LIGHTS = 16;
-  const list = course.lights.slice(0, MAX_LIGHTS);
+  const MAX_LIGHTS = 28;
+  const list = [...course.lights].sort((a, b) => (b.prio || 0) - (a.prio || 0)).slice(0, MAX_LIGHTS);
   for (const l of list) {
-    const light = new THREE.PointLight(0xffd9a0, 0.9, 22, 1.6);
+    const light = new THREE.PointLight(l.color || 0xffd9a0, l.intensity || 0.9, l.distance || 24, 1.6);
     light.position.set(l.x + 0.5, l.y + 0.5, l.z + 0.5);
     scene.add(light);
     courseLights.push(light);
@@ -233,7 +235,7 @@ function courseTick(dt) {
     if (r && inRegion(r)) {
       cs.currentCheckpoint = i;
       ui.checkpointToast();
-      ui.setCheckpointText(i, course.checkpoints.length - 1);
+      ui.setCheckpointText(i, course.checkpoints.length - 1, course.checkpoints[i] && course.checkpoints[i].name);
       break;
     }
   }
@@ -253,11 +255,12 @@ function restartCourse() {
   courseState = freshCourseState();
   player.position = { x: course.spawn.x, y: course.spawn.y, z: course.spawn.z };
   player.velocity = { x: 0, y: 0, z: 0 };
-  player.yaw = 0; player.pitch = 0;
+  player.yaw = course.spawnYaw != null ? course.spawnYaw : -Math.PI / 2;
+  player.pitch = 0;
   player.health = COURSE_HP;
   player.flying = false;
   ui.updateCourseTimer(0);
-  ui.setCheckpointText(0, course.checkpoints.length - 1);
+  ui.setCheckpointText(0, course.checkpoints.length - 1, course.checkpoints[0] && course.checkpoints[0].name);
   ui.updateCourseVitals(COURSE_HP, COURSE_HP, 0, LAVA_MAX_STRIKES);
   syncControls();
   controls.beginPlay();
@@ -358,6 +361,15 @@ window.__game = {
   get courseState() { return courseState; },
   ui, controls,
   getDayTime: () => dayTime,
+  skipHeal(sec = 120) {
+    if (!courseState || !player) return;
+    courseState.healClock += sec;
+    while (courseState.healAt.length && courseState.healClock >= courseState.healAt[0]) {
+      courseState.healAt.shift();
+      if (player.health < COURSE_HP) player.health += 1;
+    }
+    ui.updateCourseVitals(player.health, COURSE_HP, courseState.lavaStrikes, LAVA_MAX_STRIKES);
+  },
 };
 
 animate();
