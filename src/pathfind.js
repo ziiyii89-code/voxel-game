@@ -212,6 +212,17 @@ export function findWalkablePath(get, spawn, finish, budget) {
   };
 }
 
+export function findPathTo(get, start, end, budget, radius = 2) {
+  const ex = Math.floor(end.x), ey = Math.floor(end.y), ez = Math.floor(end.z);
+  return findWalkablePath(get, start, {
+    region: {
+      minX: ex - radius, maxX: ex + radius,
+      minY: ey - 2, maxY: ey + 5,
+      minZ: ez - radius, maxZ: ez + radius,
+    },
+  }, budget);
+}
+
 export function checkpointOnPath(path, checkpoints, radius = 3) {
   const missing = [];
   for (let i = 0; i < checkpoints.length; i++) {

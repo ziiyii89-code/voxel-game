@@ -186,6 +186,20 @@ export function isClimbable(id) {
   return id === BLOCK.LADDER || id === BLOCK.VINE;
 }
 
+// Horizontal unit vector from a climbable cell toward a supporting wall.
+// Used to draw a thin plane on that face instead of a full cube.
+export function climbWallDir(world, x, y, z) {
+  const dirs = [[-1, 0], [1, 0], [0, -1], [0, 1]];
+  for (const [dx, dz] of dirs) {
+    const n = world.getBlock(x + dx, y, z + dz);
+    if (isSolid(n) && isOpaque(n)) return { dx, dz };
+  }
+  for (const [dx, dz] of dirs) {
+    if (isSolid(world.getBlock(x + dx, y, z + dz))) return { dx, dz };
+  }
+  return { dx: 0, dz: -1 };
+}
+
 export function isIce(id) {
   return id === BLOCK.ICE;
 }

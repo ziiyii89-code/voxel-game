@@ -47,26 +47,24 @@ Fly, break, and place are disabled. There is no sandbox mode.
   independently.
 - **Void**: falling below the course respawns at the last **checkpoint**.
 
-### The course (layered, hard)
+### The course (箱庭 citadel)
 
-A bounded **80×80** map, **128** blocks tall. No open plains — the route is
-built as stacked, themed structures with real height changes (look **down** a
-lava shaft, look **up** from a cavern pit).
+A compact **cliff-side fortress** (80×80): courtyard, curtain walls, cliff
+path, sewers, keep interiors, and a roof shrine. You can look down from the
+battlements into the yard you started in, and shortcuts (ladders/vines) loop
+routes back together — like a Souls-style box garden, not a line of pads.
 
-1. **熔岩门 Ember Gate** — obsidian/gold plaza, warm-up jumps over a lava canal
-2. **灰烬之塔 Ash Spire** — spiral parkour up a hollow tower (stained glass,
-   quartz pillars, look-down hole over magma)
-3. **水晶群岛 Crystal Archipelago** — floating islands, 1-wide ice beams, max
-   jump gaps, exposure
-4. **深渊迷宫 The Hollow** — spiral descent well, then a **BFS-verified**
-   carved-stone cavern maze (swim-out water cistern; vines if you miss a pad)
-5. **彩窗堡 Glass Keep** — stained-glass hall, quartz colonnade, rooftop beams
-6. **天空圣殿 Sky Sanctum** — exposed sky ascent to a prismarine temple and the
-   finish beacon
+Routes (all real floors/stairs, not floating cubes):
 
-Emerald checkpoints sit between zones. Narrow beams and gaps sit near the
-player’s jump budget (sprint jump, small margin) — every required jump is
-**asserted** from `player.js` physics constants at generation time.
+1. **庭院 起点** — cobble yard, houses, well, garden
+2. **城墙** — stairs up, walk the walls (east / north / west)
+3. **断崖** — gate → stone ledges along the lava gorge
+4. **地道** — undercroft maze under the yard (well drop / west stairs)
+5. **内城** — keep ground floor
+6. **城垛 / 终点** — battlement into the keep, stairs to the roof beacon
+
+Ladders and vines are **thin planes on walls**; you climb in front of the wall,
+not inside a cube.
 
 ## Correctness
 
